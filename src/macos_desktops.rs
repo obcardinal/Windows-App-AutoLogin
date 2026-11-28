@@ -32,6 +32,24 @@ impl DeviceChoice {
             ambiguous: false,
         }
     }
+
+    pub(crate) fn picker_label(&self, group: &[DeviceChoice]) -> String {
+        if self.ambiguous {
+            return format!("{} (multiple windows)", self.name);
+        }
+        if group
+            .iter()
+            .any(|other| other.id != self.id && other.name == self.name)
+        {
+            let owner = if self.owner.is_empty() {
+                "Local PC"
+            } else {
+                &self.owner
+            };
+            return format!("{} · {owner}", self.name);
+        }
+        self.name.clone()
+    }
 }
 
 #[derive(Clone, Default)]
@@ -618,6 +636,29 @@ mod tests {
             choices_from_sources(Ok(vec!["Desktop".into()]), Ok(vec![saved(), other])).unwrap();
         assert_eq!(choices.open[0].id, WINDOW_ONLY);
         assert_eq!(choices.saved.len(), 2);
+    }
+
+    #[test]
+    fn picker_disambiguates_only_byte_identical_names_in_the_same_group() {
+        let choice = |name, owner, id| DeviceChoice::saved(&SavedDevice::for_test(id, name, owner));
+        let work = choice("Caf\u{e9}", "Work", "workspace:1");
+        let accent = choice("Cafe\u{301}", "Work", "workspace:2");
+        let local = choice("Caf\u{e9}", "", "bookmark:3");
+        let group = [work.clone(), accent.clone()];
+        assert_eq!(work.picker_label(&group), work.name);
+        assert_eq!(accent.picker_label(&group), accent.name);
+        let group = [work.clone(), accent.clone(), local.clone()];
+        assert_eq!(work.picker_label(&group), "Caf\u{e9} · Work");
+        assert_eq!(local.picker_label(&group), "Caf\u{e9} · Local PC");
+        assert_eq!(accent.picker_label(&group), accent.name);
+        let ambiguous = DeviceChoice {
+            ambiguous: true,
+            ..work
+        };
+        assert_eq!(
+            ambiguous.picker_label(&group),
+            "Caf\u{e9} (multiple windows)"
+        );
     }
 
     #[test]

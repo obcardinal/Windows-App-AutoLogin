@@ -1,8 +1,5 @@
-#[cfg(not(test))]
 use crate::macos_ax::desktops::remote_pc_session_title;
-#[cfg(not(test))]
 use crate::macos_ax::device_launch::saved_remote_pc;
-#[cfg(not(test))]
 use crate::macos_ax::remote_pc_info::request_session_remote_pc;
 use crate::macos_ax::remote_pc_info::SessionRemotePc;
 use crate::models::Account;
@@ -65,38 +62,48 @@ impl RemotePcLookup {
     }
 }
 
+/// Resolve the same selected device for both account editors. Existing, unbound
+/// Connection Information dialogs must keep their confirmation requirement.
+pub(super) fn read_remote_pc(
+    account: &Account,
+    cancelled: impl Fn() -> bool,
+    on_handoff: impl FnMut(i32),
+) -> anyhow::Result<SessionRemotePc> {
+    anyhow::ensure!(!cancelled(), "Cancelled.");
+    if let Some(host) = saved_remote_pc(&account.vm_device_id)?
+        .and_then(|host| crate::models::canonical_remote_pc(&host))
+        .filter(|host| !crate::remote_pc::is_cloud_pc_gateway(host))
+    {
+        return Ok(SessionRemotePc::Selected(host));
+    }
+    anyhow::ensure!(!cancelled(), "Cancelled.");
+    let title = remote_pc_session_title(
+        &account.vm_device_id,
+        &account.vm_target,
+        &account.vm_profile,
+    )?;
+    anyhow::ensure!(!cancelled(), "Cancelled.");
+    request_session_remote_pc(title.as_deref(), cancelled, on_handoff)
+}
+
 #[cfg(not(test))]
 fn dispatch(
     ctx: &egui::Context,
     account: &Account,
     worker: std::sync::Weak<OnceLock<Completion>>,
 ) -> std::io::Result<()> {
-    let id = account.vm_device_id.clone();
-    let name = account.vm_target.clone();
-    let owner = account.vm_profile.clone();
+    let account = account.clone();
     let repaint = ctx.clone();
     let viewport = ctx.viewport_id();
     std::thread::Builder::new()
         .name("remote-pc-import".into())
         .spawn(move || {
             let mut handoff_pid = None;
-            let result = (|| -> anyhow::Result<SessionRemotePc> {
-                anyhow::ensure!(worker.strong_count() != 0, "Cancelled.");
-                if let Some(host) = saved_remote_pc(&id)?
-                    .and_then(|host| crate::models::canonical_remote_pc(&host))
-                    .filter(|host| !crate::remote_pc::is_cloud_pc_gateway(host))
-                {
-                    return Ok(SessionRemotePc::Selected(host));
-                }
-                anyhow::ensure!(worker.strong_count() != 0, "Cancelled.");
-                let title = remote_pc_session_title(&id, &name, &owner)?;
-                anyhow::ensure!(worker.strong_count() != 0, "Cancelled.");
-                request_session_remote_pc(
-                    title.as_deref(),
-                    || worker.strong_count() == 0,
-                    |pid| handoff_pid = Some(pid),
-                )
-            })()
+            let result = read_remote_pc(
+                &account,
+                || worker.strong_count() == 0,
+                |pid| handoff_pid = Some(pid),
+            )
             .map_err(|error| error.to_string());
             if let Some(completion) = worker.upgrade() {
                 let _ = completion.set(Completion {
@@ -122,9 +129,12 @@ fn dispatch(
 }
 
 fn needs_address(account: &Account) -> bool {
-    account.has_vm_device()
-        && crate::models::canonical_remote_pc(&account.remote_pc)
-            .is_none_or(|host| crate::remote_pc::is_cloud_pc_gateway(&host))
+    account.has_vm_device() && needs_lookup(&account.remote_pc)
+}
+
+pub(super) fn needs_lookup(address: &str) -> bool {
+    crate::models::canonical_remote_pc(address)
+        .is_none_or(|host| crate::remote_pc::is_cloud_pc_gateway(&host))
 }
 
 /// Explicit selection is the retry action, including reselecting the same VM.

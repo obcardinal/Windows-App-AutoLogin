@@ -3537,24 +3537,7 @@ fn show_device_group(
         let selected = account.vm_target == device.name
             && (account.vm_device_id == device.id
                 || (account.vm_device_id.is_empty() && account.vm_profile == device.owner));
-        let label = if device.ambiguous {
-            format!("{} (multiple windows)", device.name)
-        } else if devices
-            .iter()
-            .any(|other| other.id != device.id && other.name == device.name)
-        {
-            format!(
-                "{} · {}",
-                device.name,
-                if device.owner.is_empty() {
-                    "Local PC"
-                } else {
-                    &device.owner
-                }
-            )
-        } else {
-            device.name.clone()
-        };
+        let label = device.picker_label(devices);
         let icon = theme::toolbar_icon(egui::include_image!("../../assets/icons/desktop.svg"))
             .tint(if selected {
                 theme::ACCENT
