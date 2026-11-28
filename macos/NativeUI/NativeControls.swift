@@ -696,11 +696,11 @@ class NativeNavigationControl: NSSegmentedControl {
         for (index, rect) in rects.enumerated() where !rect.isEmpty {
             let radius = capsule ? rect.height / 2 : 6
             let bezel = NSBezierPath(roundedRect: rect, xRadius: radius, yRadius: radius)
-            if pressedSegment == index && isEnabled(forSegment: index) && isEnabled {
-                NativeTheme.pressed.setFill()
-                bezel.fill()
-            } else if selectedSegment == index {
+            if selectedSegment == index {
                 NSColor.white.setFill()
+                bezel.fill()
+            } else if pressedSegment == index && isEnabled(forSegment: index) && isEnabled {
+                NativeTheme.pressed.setFill()
                 bezel.fill()
             } else if hoveredSegment == index && isEnabled(forSegment: index) && isEnabled {
                 NativeTheme.hover.setFill()
@@ -776,6 +776,7 @@ class NativeNavigationControl: NSSegmentedControl {
         pressedSegment = nil
         guard isEnabled, let segment = nearbySegment(at: convert(event.locationInWindow, from: nil))?.index else { return }
         if focusedSegment == segment && window?.firstResponder === self { window?.makeFirstResponder(nil) }
+        guard segment != selectedSegment else { return }
         click.begin(event, in: self)
         pressedSegment = segment
     }
@@ -789,7 +790,7 @@ class NativeNavigationControl: NSSegmentedControl {
         defer { pressedSegment = nil }
         hoveredSegment = segment(at: event)
         guard click.finish(event, in: self), let index = pressedSegment,
-              isEnabled, index < segmentCount, isEnabled(forSegment: index) else { return }
+              isEnabled, index < segmentCount, isEnabled(forSegment: index), index != selectedSegment else { return }
         if window?.firstResponder === self { window?.makeFirstResponder(nil) }
         selectedSegment = index
         sendAction(action, to: target)

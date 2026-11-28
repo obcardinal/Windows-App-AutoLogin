@@ -94,14 +94,18 @@ fn apply_toolbar_style(ui: &mut egui::Ui) {
     }
 }
 
-fn navigation_button(button: egui::Button<'_>, radius: u8) -> impl egui::Widget + '_ {
+fn navigation_button(
+    button: egui::Button<'_>,
+    selected: bool,
+    radius: u8,
+) -> impl egui::Widget + '_ {
     move |ui: &mut egui::Ui| {
         let mut button = button.corner_radius(radius);
-        // The selected tab normally paints white, including while the pointer is over it.
-        if ui
-            .ctx()
-            .read_response(ui.next_auto_id())
-            .is_some_and(|r| r.is_pointer_button_down_on())
+        if !selected
+            && ui
+                .ctx()
+                .read_response(ui.next_auto_id())
+                .is_some_and(|r| r.is_pointer_button_down_on())
         {
             button = button.fill(TAB_PRESSED);
         }
@@ -149,6 +153,7 @@ pub fn segment(
             .image_tint_follows_text_color(true)
             .wrap_mode(egui::TextWrapMode::Extend)
             .min_size(egui::vec2(0.0, 28.0)),
+        selected,
         6,
     ))
 }
@@ -197,9 +202,13 @@ pub(super) fn section_switcher<T: Copy + PartialEq>(
             egui::vec2(natural_width * scale, HEIGHT - 2.0 * INSET),
         );
         let label = egui::RichText::new(label).text_style(egui::TextStyle::Button);
-        let button = egui::Button::selectable(value == selected, label).truncate();
+        let is_selected = value == selected;
+        let button = egui::Button::selectable(is_selected, label).truncate();
         if controls
-            .place(rect, navigation_button(button, radius - INSET as u8))
+            .place(
+                rect,
+                navigation_button(button, is_selected, radius - INSET as u8),
+            )
             .clicked()
         {
             next = value;
@@ -744,6 +753,13 @@ mod tests {
             assert_eq!(rect, selected_rect);
             assert_ne!(fill, hover);
             assert_ne!(fill, pressed);
+            for event in [
+                egui::Event::PointerMoved(pos),
+                button(pos, true),
+                button(pos, false),
+            ] {
+                assert_eq!(painted(&render(vec![event])), Some((selected_rect, fill)));
+            }
 
             render(vec![egui::Event::Key {
                 key: egui::Key::Tab,

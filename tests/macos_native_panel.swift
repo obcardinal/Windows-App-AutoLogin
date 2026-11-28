@@ -432,14 +432,15 @@ private func verifyAccountListDragScrolling(in app: NSApplication) {
     precondition(!window.isMainWindow && !window.isKeyWindow)
 }
 
+private final class PointerActionCounter: NSObject {
+    var count = 0
+    @objc func pressed(_ sender: NSControl) { count += 1 }
+}
+
 private func verifyPointerActivation() {
     final class TestWindow: NSPanel {
         override var canBecomeKey: Bool { false }
         override var canBecomeMain: Bool { false }
-    }
-    final class Target: NSObject {
-        var count = 0
-        @objc func pressed(_ sender: NSControl) { count += 1 }
     }
     let window = TestWindow(contentRect: NSRect(x: 0, y: 0, width: 400, height: 160),
                             styleMask: [.nonactivatingPanel, .borderless], backing: .buffered, defer: false)
@@ -449,13 +450,13 @@ private func verifyPointerActivation() {
     window.ignoresMouseEvents = true
     window.orderBack(nil)
     defer { window.orderOut(nil) }
-    let target = Target()
-    let button = NativeActionButton(title: "Action", target: target, action: #selector(Target.pressed(_:)))
+    let target = PointerActionCounter()
+    let button = NativeActionButton(title: "Action", target: target, action: #selector(PointerActionCounter.pressed(_:)))
     let toggle = NativeSwitch()
     let segments = NativeNavigationControl(labels: ["Accounts", "Settings"], trackingMode: .selectOne,
-                                            target: target, action: #selector(Target.pressed(_:)))
+                                            target: target, action: #selector(PointerActionCounter.pressed(_:)))
     toggle.target = target
-    toggle.action = #selector(Target.pressed(_:))
+    toggle.action = #selector(PointerActionCounter.pressed(_:))
     button.setButtonType(.toggle)
     for control in [button, toggle, segments] as [NSControl] {
         control.sizeToFit()
@@ -536,6 +537,14 @@ private func verifySegmentPointerFeedback(in app: NSApplication) {
         let chosen = brightness()
         group.mouseMoved(with: event(.mouseMoved))
         precondition(chosen > idle && brightness() == chosen, "The selected segment stays white under the pointer")
+        let repeatClicks = PointerActionCounter()
+        group.target = repeatClicks
+        group.action = #selector(PointerActionCounter.pressed(_:))
+        group.mouseDown(with: event(.leftMouseDown))
+        precondition(brightness() == chosen, "Pressing the selected segment changed its appearance")
+        group.mouseUp(with: event(.leftMouseUp))
+        precondition(brightness() == chosen && group.selectedSegment == target && repeatClicks.count == 0,
+                     "Clicking the selected segment must leave it selected without sending another action")
         let bitmap = group.bitmapImageRepForCachingDisplay(in: group.bounds)!
         group.cacheDisplay(in: group.bounds, to: bitmap)
         let scale = CGFloat(bitmap.pixelsWide) / group.bounds.width
