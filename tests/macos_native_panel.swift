@@ -1036,14 +1036,49 @@ private func verifyDraftAndPhoneNavigation(in app: NSApplication) {
         picker.selectedSegment = index
         act(picker)
     }
-    func openWizard() {
+    func selectPhoneSettings() {
         select("Settings")
         let sections = segments("2FA")
         if sections.label(forSegment: sections.selectedSegment) != "2FA" { select("2FA") }
         waitUntil("2FA device row refreshed") { button("Sign-in details…", in: panelViews()) != nil }
+    }
+    func openWizard() {
+        selectPhoneSettings()
         act(button("Sign-in details…", in: panelViews())!)
         precondition(panelViews().compactMap { $0 as? NSTextField }.contains { $0.stringValue == "iPhone sign-in" })
     }
+
+    selectPhoneSettings()
+    // A click detaches the whole page. Its button receives no mouseExited before
+    // we return from the other page with the pointer still on that page's action.
+    for title in ["Sign-in details…", "Back to Settings", "Sign-in details…", "Back to Settings"] {
+        panel.contentView!.layoutSubtreeIfNeeded()
+        let action = button(title, in: panelViews())!
+        func fillBrightness() -> CGFloat {
+            let bitmap = action.bitmapImageRepForCachingDisplay(in: action.bounds)!
+            action.cacheDisplay(in: action.bounds, to: bitmap)
+            let color = bitmap.colorAt(x: 5, y: bitmap.pixelsHigh / 2)!.usingColorSpace(.sRGB)!
+            return (color.redComponent + color.greenComponent + color.blueComponent) / 3
+        }
+        let idle = fillBrightness()
+        precondition(idle > 0.99, "\(title) retained its highlight after navigation")
+        let point = action.convert(NSPoint(x: action.bounds.midX, y: action.bounds.midY), to: nil)
+        let entered = NSEvent.enterExitEvent(with: .mouseEntered, location: point, modifierFlags: [], timestamp: 1,
+            windowNumber: panel.windowNumber, context: nil, eventNumber: 1, trackingNumber: 0, userData: nil)!
+        action.mouseEntered(with: entered)
+        let hover = fillBrightness()
+        precondition(hover < idle, "\(title) should show fresh hover feedback")
+        func click(_ type: NSEvent.EventType, at time: TimeInterval) -> NSEvent {
+            NSEvent.mouseEvent(with: type, location: point, modifierFlags: [], timestamp: time,
+                windowNumber: panel.windowNumber, context: nil, eventNumber: 1, clickCount: 1, pressure: 1)!
+        }
+        action.mouseDown(with: click(.leftMouseDown, at: 1))
+        let pressed = fillBrightness()
+        precondition(pressed != hover && pressed != idle, "\(title) should show press feedback")
+        action.mouseUp(with: click(.leftMouseUp, at: 1.1))
+        precondition(action.window == nil && !panel.isVisible && !panel.isKeyWindow)
+    }
+    select("Accounts")
 
     for (index, action) in ["Save", "Cancel"].enumerated() {
         let add = panelViews().compactMap { $0 as? NSButton }.first {

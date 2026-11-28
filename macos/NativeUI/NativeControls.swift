@@ -474,7 +474,9 @@ class NativeClickButton: NSButton {
 
     private var style: NativeButtonStyle?
     private var styleTracking: NSTrackingArea?
-    private var styleHovered = false
+    private var styleHovered = false {
+        didSet { if style != nil && oldValue != styleHovered { needsDisplay = true } }
+    }
     // The diagnostics toolbar can wrap a caption within the space left on its
     // current row. Keep the action's original title for accessibility.
     var titleRows: [String] = [] { didSet { if titleRows != oldValue { needsDisplay = true } } }
@@ -500,16 +502,30 @@ class NativeClickButton: NSButton {
         return .init(width: NativeTheme.layoutWidth(title, size: font!.pointSize) + 24, height: 28)
     }
 
+    override func viewWillMove(toWindow newWindow: NSWindow?) {
+        // Removing a page can detach a hovered button before AppKit sends mouseExited.
+        if newWindow !== window { styleHovered = false }
+        super.viewWillMove(toWindow: newWindow)
+    }
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        guard style != nil, let window, window.isKeyWindow, !isHiddenOrHasHiddenAncestor else {
+            styleHovered = false
+            return
+        }
+        let pointer = convert(window.mouseLocationOutsideOfEventStream, from: nil)
+        styleHovered = visibleRect.contains(pointer)
+    }
+
     override func mouseEntered(with event: NSEvent) {
         super.mouseEntered(with: event)
         styleHovered = true
-        if style != nil { needsDisplay = true }
     }
 
     override func mouseExited(with event: NSEvent) {
         super.mouseExited(with: event)
         styleHovered = false
-        if style != nil { needsDisplay = true }
     }
 
     override func highlight(_ flag: Bool) { super.highlight(flag); if style != nil { needsDisplay = true } }
