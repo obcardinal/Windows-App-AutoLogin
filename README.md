@@ -24,7 +24,7 @@ These checks run on your computer. The Microsoft client handles authentication. 
 
 | Platform | Download | Install |
 | --- | --- | --- |
-| macOS 11+, Apple Silicon | [macOS v1.0.5](https://github.com/obcardinal/Windows-App-AutoLogin/releases/tag/v1.0.5) | Extract the ZIP and move `Windows App AutoLogin.app` to `/Applications`. Install Microsoft's client at `/Applications/Windows App.app`. |
+| macOS 11+, Apple Silicon | [macOS v1.1.0](https://github.com/obcardinal/Windows-App-AutoLogin/releases/tag/v1.1.0) | Extract the ZIP and move `Windows App AutoLogin.app` to `/Applications`. Install Microsoft's client at `/Applications/Windows App.app`. |
 | Windows 10/11, x64 | [Windows v0.4.0](https://github.com/obcardinal/Windows-App-AutoLogin/releases/tag/v0.4.0) | Extract the ZIP and run `WindowsAppAutoLogin.exe`. Keep `WindowsAppAutoLoginUI.exe` in the same folder. Both executables are unsigned. |
 
 1. Open AutoLogin. On macOS, grant it **Accessibility** under **System Settings → Privacy & Security** so it can read and fill the sign-in prompt.
@@ -61,7 +61,7 @@ AutoLogin remembers the window’s device while it stays open. If the window can
 
 ### Confirm a sign-in on your iPhone
 
-In **Settings → 2FA → Devices → Connect iPhone…**, choose your unlocked phone and click **Connect iPhone**. For first-time pairing, use **Open device pairing…** and follow Apple’s prompts.
+In **Settings → 2FA → Devices → Connect iPhone…**, choose your unlocked phone and click **Connect iPhone**. If the list is empty, the pairing guide opens below the connection controls. To add another phone, expand **Pair another iPhone**.
 
 AutoLogin verifies the Wi-Fi connection and prepares the sign-in helper if needed. Setup uses your saved Xcode signing account or the only available one. If you need to choose an account or enable Developer Mode or UI Automation on your iPhone, follow the setup screen.
 
