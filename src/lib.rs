@@ -12,4 +12,5 @@ pub mod diagnose;
 #[cfg(all(target_os = "macos", feature = "diagnostics-ui"))]
 mod macos_identity;
 
+pub mod account_monogram;
 pub mod ui_fonts;

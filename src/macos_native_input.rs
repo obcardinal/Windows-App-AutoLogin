@@ -1,6 +1,19 @@
 #[path = "macos_email_history.rs"]
 mod email_history;
 
+#[no_mangle]
+unsafe extern "C" fn waal_monogram_colors(
+    bytes: *const u8,
+    length: usize,
+) -> windows_app_autologin::account_monogram::MonogramColors {
+    let email = if bytes.is_null() {
+        ""
+    } else {
+        std::str::from_utf8(unsafe { std::slice::from_raw_parts(bytes, length) }).unwrap_or_default()
+    };
+    windows_app_autologin::account_monogram::colors_for_email(email)
+}
+
 fn default_monospace_font() -> &'static [u8] {
     use eframe::egui::{FontData, FontDefinitions, FontFamily};
     use std::sync::{Arc, OnceLock};

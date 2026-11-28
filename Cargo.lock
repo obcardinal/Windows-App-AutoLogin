@@ -5089,6 +5089,7 @@ dependencies = [
  "egui_extras",
  "embed-resource",
  "ghash",
+ "icu_normalizer",
  "image",
  "keyring",
  "libc",

@@ -6,6 +6,8 @@
 bool waal_native_start_controls(void);
 // Borrowed bytes in the executable, valid for its lifetime.
 const uint8_t *waal_ui_asset(const char *name, size_t *length);
+typedef struct { uint8_t background[3]; uint8_t foreground[3]; } WAALMonogramColors;
+WAALMonogramColors waal_monogram_colors(const uint8_t *email, size_t length);
 uint8_t waal_command_key(const char *characters, uint16_t scancode);
 typedef struct WAALWheel WAALWheel;
 enum { WAALWheelTick, WAALWheelStart, WAALWheelMove, WAALWheelEnd };

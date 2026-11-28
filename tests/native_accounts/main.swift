@@ -2435,3 +2435,27 @@ private func verifyCopyAcrossRows() {
 }
 verifyCopyAcrossRows()
 print("Passed forward, reverse, refreshed and single-label selection in an unordered Accounts window")
+
+private func verifyAccountMonogramColors() {
+    func colors(_ records: [[String: String]]) -> [(CGColor, CGColor)] {
+        let table = AccountsController(config: ["accounts": records])
+        let labels = descendants(table.view).compactMap { $0 as? NSTextField }.filter { $0.stringValue == "AM" }
+        precondition(labels.count == records.count)
+        return labels.sorted { $0.superview!.frame.minY < $1.superview!.frame.minY }.map {
+            ($0.superview!.layer!.backgroundColor!, $0.textColor!.cgColor)
+        }
+    }
+    let firstDevice = colors([
+        ["id": "a", "username": "a.morgan@example.test"],
+        ["id": "b", "username": "alex.morgan@office.test"]
+    ])
+    let otherDevice = colors([
+        ["id": "d", "username": "  ALEX.MORGAN@OFFICE.TEST "],
+        ["id": "c", "username": "A.Morgan@Example.Test"]
+    ])
+    precondition(firstDevice[0] == (NativeTheme.rgb(232, 238, 255).cgColor, NativeTheme.rgb(65, 84, 155).cgColor))
+    precondition(firstDevice[1] == (NativeTheme.rgb(242, 231, 251).cgColor, NativeTheme.rgb(122, 76, 147).cgColor))
+    precondition(firstDevice[0] == otherDevice[1] && firstDevice[1] == otherDevice[0],
+                 "The same email must keep its badge colors across devices, IDs and row order")
+}
+verifyAccountMonogramColors()

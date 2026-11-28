@@ -48,6 +48,7 @@ aes = { version = "0.8", features = ["zeroize"] }
 ghash = { version = "0.5", features = ["zeroize"] }
 polyval = { version = "0.6", features = ["zeroize"] }
 sha2 = "0.10"
+icu_normalizer = { version = "2.2", default-features = false, features = ["compiled_data"] }
 base64 = "0.22"
 rand = "0.8"
 auto-launch = "0.6"

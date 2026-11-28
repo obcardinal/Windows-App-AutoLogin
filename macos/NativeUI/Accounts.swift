@@ -300,18 +300,14 @@ private func initials(_ email: String) -> String {
 }
 
 private func monogram(_ account: AccountRecord) -> NSView {
-    let palette: [(Int, Int)] = [
-        (0xe8eeff, 0x41549b), (0xddf1eb, 0x2b6b58), (0xf2e7fb, 0x7a4c93),
-        (0xfbeadb, 0x8e5630), (0xe0f0f8, 0x276482)
-    ]
-    func rgb(_ value: Int) -> NSColor {
-        NSColor(srgbRed: CGFloat(value >> 16) / 255, green: CGFloat((value >> 8) & 255) / 255,
-                blue: CGFloat(value & 255) / 255, alpha: 1)
+    var email = account.email
+    let colors = email.withUTF8 { waal_monogram_colors($0.baseAddress, $0.count) }
+    func rgb(_ channels: (UInt8, UInt8, UInt8)) -> NSColor {
+        NativeTheme.rgb(CGFloat(channels.0), CGFloat(channels.1), CGFloat(channels.2))
     }
-    let index = account.id.utf8.reduce(0) { ($0 + Int($1)) % palette.count }
     let badge = NSView(frame: NSRect(x: 0, y: 0, width: 31, height: 31))
-    roundView(badge, color: rgb(palette[index].0), radius: 9)
-    let ink = rgb(palette[index].1)
+    roundView(badge, color: rgb(colors.background), radius: 9)
+    let ink = rgb(colors.foreground)
     let name = initials(account.email)
     if name.isEmpty {
         accountsGlyph(in: badge, inset: 7, color: ink)

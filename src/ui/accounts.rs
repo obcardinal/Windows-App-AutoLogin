@@ -2362,39 +2362,17 @@ fn account_initials(email: &str) -> String {
 
 fn account_monogram(ui: &mut egui::Ui, account: &Account) {
     use egui::Color32;
-    const SWATCHES: [(Color32, Color32); 5] = [
-        (
-            Color32::from_rgb(232, 238, 255),
-            Color32::from_rgb(65, 84, 155),
-        ),
-        (
-            Color32::from_rgb(221, 241, 235),
-            Color32::from_rgb(43, 107, 88),
-        ),
-        (
-            Color32::from_rgb(242, 231, 251),
-            Color32::from_rgb(122, 76, 147),
-        ),
-        (
-            Color32::from_rgb(251, 234, 219),
-            Color32::from_rgb(142, 86, 48),
-        ),
-        (
-            Color32::from_rgb(224, 240, 248),
-            Color32::from_rgb(39, 100, 130),
-        ),
-    ];
     let (tile, _) =
         ui.allocate_exact_size(egui::Vec2::splat(ACCOUNT_TILE_SIZE), egui::Sense::hover());
     if !ui.is_rect_visible(tile) {
         return;
     }
     let initials = account_initials(&account.username);
-    let palette_index = account
-        .id
-        .bytes()
-        .fold(0usize, |sum, byte| sum.wrapping_add(byte as usize));
-    let (fill, ink) = SWATCHES[palette_index % SWATCHES.len()];
+    let colors = windows_app_autologin::account_monogram::colors_for_email(&account.username);
+    let [r, g, b] = colors.background;
+    let fill = Color32::from_rgb(r, g, b);
+    let [r, g, b] = colors.foreground;
+    let ink = Color32::from_rgb(r, g, b);
     ui.painter().rect_filled(tile, 9, fill);
     if initials.is_empty() {
         egui::Image::new(egui::include_image!("../../assets/icons/users.svg"))
