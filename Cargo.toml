@@ -25,6 +25,13 @@ name = "diagnose-macos-ui"
 path = "src/bin/diagnose-macos-ui.rs"
 required-features = ["diagnostics-ui"]
 
+# Exercise production text and wheel input in the offscreen AppKit tests.
+[[example]]
+name = "native_email_history"
+path = "src/macos_native_input.rs"
+crate-type = ["cdylib"]
+required-features = ["native-ui-preview"]
+
 [dependencies]
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
