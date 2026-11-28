@@ -13,6 +13,7 @@ private final class ServiceHeader: NSStackView {
         self.captions = NSStackView(views: captions)
         actions = NSStackView(views: controls)
         super.init(frame: .zero)
+        distribution = .fill
         spacing = 4
         self.captions.spacing = 8
         actions.spacing = 8
@@ -21,6 +22,8 @@ private final class ServiceHeader: NSStackView {
         actions.userInterfaceLayoutDirection = .rightToLeft
         spacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
         for view in [self.captions, spacer, actions] { addArrangedSubview(view) }
+        self.captions.leadingAnchor.constraint(equalTo: leadingAnchor).isActive = true
+        actions.trailingAnchor.constraint(equalTo: trailingAnchor).isActive = true
     }
 
     required init?(coder: NSCoder) { fatalError("Use init(title:controls:)") }
@@ -38,7 +41,7 @@ private final class ServiceHeader: NSStackView {
         captions.orientation = captionWidth <= width ? .horizontal : .vertical
         captions.alignment = captionWidth <= width ? .centerY : .leading
         orientation = headerFits ? .horizontal : .vertical
-        alignment = headerFits ? .centerY : .leading
+        alignment = headerFits ? .centerY : .notAnAttribute
         spacer.isHidden = !headerFits
     }
 }
@@ -129,8 +132,8 @@ final class SettingsController: NSViewController {
     private lazy var picker = NativeNavigationControl(labels: Section.allCases.map(\.title),
         trackingMode: .selectOne, target: self, action: #selector(selectSection(_:)))
     private let body = NSStackView()
-    private let phoneRow = NSStackView()
-    private let notificationRow = NSStackView()
+    private let phoneRow = NSView()
+    private let notificationRow = NSView()
     private var displayedPhone: [String: String]?
     private var displayedTelegram: TelegramCard?
     private let scroll = NativeVerticalScrollView()
@@ -326,7 +329,7 @@ final class SettingsController: NSViewController {
             if displayedPhone != phone {
                 let phoneButton = button(.phoneDetails, retaining: true)
                 phoneButton.isEnabled = phoneSetupAvailable
-                phoneRow.setViews([phoneSummary(button: phoneButton)], in: .leading)
+                setSummary(phoneSummary(button: phoneButton), in: phoneRow)
                 displayedPhone = phone
             }
             if displayedTelegram != telegram {
@@ -342,9 +345,9 @@ final class SettingsController: NSViewController {
                     for action in actions { action.isEnabled = false }
                     retry?.isEnabled = false
                 }
-                notificationRow.setViews([telegramSummary(status: telegram.status,
+                setSummary(telegramSummary(status: telegram.status,
                     details: usage, actions: actions, busy: actions.isEmpty, error: telegram.error,
-                    retry: retry, openError: telegram.openError)], in: .leading)
+                    retry: retry, openError: telegram.openError), in: notificationRow)
                 displayedTelegram = telegram
             }
             serviceHeaders.removeAll { !$0.isDescendant(of: body) }
@@ -499,6 +502,18 @@ final class SettingsController: NSViewController {
         box.widthAnchor.constraint(equalTo: body.widthAnchor).isActive = true
     }
 
+    private func setSummary(_ summary: NSView, in row: NSView) {
+        row.subviews.forEach { $0.removeFromSuperview() }
+        row.addSubview(summary)
+        summary.translatesAutoresizingMaskIntoConstraints = false
+        NSLayoutConstraint.activate([
+            summary.leadingAnchor.constraint(equalTo: row.leadingAnchor),
+            summary.trailingAnchor.constraint(equalTo: row.trailingAnchor),
+            summary.topAnchor.constraint(equalTo: row.topAnchor),
+            summary.bottomAnchor.constraint(equalTo: row.bottomAnchor)
+        ])
+    }
+
     private func phoneSummary(button: NSButton) -> NSView {
         let title = text(phone["title"] ?? "iPhone")
         title.identifier = NSUserInterfaceItemIdentifier("phone.title")
@@ -517,6 +532,7 @@ final class SettingsController: NSViewController {
             field.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         }
         let row = NSStackView(views: [captions, button])
+        row.distribution = .fill
         row.alignment = .centerY
         row.spacing = serviceGap
         return row

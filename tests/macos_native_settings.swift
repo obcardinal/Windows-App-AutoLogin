@@ -245,6 +245,12 @@ struct SettingsTest {
         defer { withExtendedLifetime(window) {} }
         func switches() -> [NativeSwitch] { elements(view, NativeSwitch.self) }
         func button(_ name: String) -> NSButton? { elements(view, NSButton.self).first { $0.title == name } }
+        func checkTrailingEdge(_ button: NSButton) {
+            let card = elements(view, NSBox.self).first { $0.boxType == .custom && button.isDescendant(of: $0) }!
+            let inset = card.bounds.maxX - button.convert(button.bounds, to: card).maxX
+            precondition(abs(inset - 10) <= 0.5,
+                         "\(button.title) at width \(view.frame.width) has a trailing inset of \(inset) pt; expected 10")
+        }
         func click(_ control: NSControl) { precondition(control.sendAction(control.action, to: control.target)) }
         func pointer(_ kind: NSEvent.EventType, on control: NSControl, time: TimeInterval) -> NSEvent {
             let point = control.convert(NSPoint(x: control.bounds.midX, y: control.bounds.midY), to: nil)
@@ -311,6 +317,12 @@ struct SettingsTest {
         precondition(button("Connect iPhone…")?.isEnabled == true, "Storage recovery must preserve device settings")
         let stalePhone = button("Connect iPhone…")!
         let staleLink = button("Link Telegram…")!
+        for width in [554.0, 500.0, 340.0, 230.0, 720.0] {
+            view.setFrameSize(NSSize(width: width, height: 260))
+            view.layoutSubtreeIfNeeded()
+            checkTrailingEdge(stalePhone)
+            checkTrailingEdge(staleLink)
+        }
         var openedStalePhone = false
         NativeCore.openIPhoneSetup = { _ in openedStalePhone = true }
         let usageLines = ["Can wake your iPhone for faster sign-in.", "Only for Microsoft Authenticator 2FA requests."]
@@ -412,8 +424,13 @@ struct SettingsTest {
                 let rect = control.convert(control.bounds, to: view)
                 precondition(rect.minX >= 10 && rect.maxX <= width - 10 && rect.width >= control.intrinsicContentSize.width)
             }
-            if width == 552 {
-                let cancel = button("Cancel")!
+            let cancel = button("Cancel")!
+            checkTrailingEdge(cancel)
+            if width == 230 {
+                checkTrailingEdge(openTelegram)
+                precondition(!openTelegram.convert(openTelegram.bounds, to: view)
+                    .intersects(cancel.convert(cancel.bounds, to: view)), "Stacked actions must remain individually clickable")
+            } else {
                 precondition(openTelegram.convert(openTelegram.bounds, to: view).maxX <
                              cancel.convert(cancel.bounds, to: view).minX,
                              "The pending link places Open Telegram before the trailing Cancel button")
