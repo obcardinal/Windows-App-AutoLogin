@@ -1,4 +1,7 @@
 #[cfg(target_os = "macos")]
+#[path = "../macos_native_accounts.rs"]
+pub(crate) mod native;
+#[cfg(target_os = "macos")]
 #[path = "remote_pc_import.rs"]
 mod remote_pc_import;
 #[cfg(target_os = "macos")]

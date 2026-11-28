@@ -53,7 +53,7 @@ const PASSWORD_TRANSACTION_TEMP_FILE_PREFIXES: &[&str] =
     &["passwords.json.tmp.", "staged-fallback-keys.json.tmp."];
 const LEGACY_FALLBACK_KEY_RESIDUE_PREFIXES: &[&str] =
     &["fallback.json.invalid.", "fallback.key.invalid."];
-const MAX_CONFIG_FILE_BYTES: u64 = 1024 * 1024;
+pub(crate) const MAX_CONFIG_FILE_BYTES: u64 = 1024 * 1024;
 const MAX_PASSWORD_FILE_BYTES: u64 = 1024 * 1024;
 const MAX_FALLBACK_KEY_FILE_BYTES: u64 = 128;
 const MAX_PENDING_STORAGE_OPERATION_FILE_BYTES: u64 = 64 * 1024;

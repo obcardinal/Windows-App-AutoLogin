@@ -49,6 +49,10 @@ pub(crate) mod macos_lock_screen;
 #[cfg(target_os = "macos")]
 mod macos_native_phone;
 #[cfg(target_os = "macos")]
+mod macos_native_settings;
+#[cfg(target_os = "macos")]
+mod macos_native_ui;
+#[cfg(target_os = "macos")]
 pub(crate) mod macos_panel;
 #[cfg(target_os = "macos")]
 mod macos_reopen;
@@ -363,17 +367,35 @@ fn run_full_ui(initial_tab: models::Tab) -> anyhow::Result<()> {
     };
 
     let startup = load_full_ui_config();
-    let config = startup.config;
     #[cfg(target_os = "macos")]
-    let presentation = if config.settings.hide_menu_bar_icon {
-        macos_panel::Presentation::Window
-    } else {
-        std::env::var(MACOS_UI_PRESENTATION_ENV)
-            .ok()
-            .and_then(|value| macos_panel::Presentation::decode(&value))
-            .unwrap_or(macos_panel::Presentation::Window)
-    };
-    let storage_recovery_ready = startup.storage_recovery_ready;
+    {
+        let presentation = if startup.config.settings.hide_menu_bar_icon {
+            macos_panel::Presentation::Window
+        } else {
+            std::env::var(MACOS_UI_PRESENTATION_ENV)
+                .ok()
+                .and_then(|value| macos_panel::Presentation::decode(&value))
+                .unwrap_or(macos_panel::Presentation::Window)
+        };
+        macos_native_ui::run(
+            initial_tab,
+            presentation,
+            &startup.config,
+            startup.storage_recovery_ready,
+        )
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        run_egui_full_ui(initial_tab, startup.config, startup.storage_recovery_ready)
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn run_egui_full_ui(
+    initial_tab: models::Tab,
+    config: models::AppConfig,
+    storage_recovery_ready: bool,
+) -> anyhow::Result<()> {
     let (worker_tx, _worker_rx) = tokio_channel::<background::WorkerCommand>(32);
     let ui_worker_invalidator = background::WorkerInvalidator::new();
     let ui_worker_pause_latch = ui_worker_invalidator.pause_latch();
@@ -403,9 +425,6 @@ fn run_full_ui(initial_tab: models::Tab) -> anyhow::Result<()> {
         .with_icon(load_icon()?)
         .with_visible(true)
         .with_active(true);
-    #[cfg(target_os = "macos")]
-    let viewport = macos_panel::configure_viewport(viewport, presentation)
-        .with_visible(matches!(presentation, macos_panel::Presentation::Window));
     let native_options = eframe::NativeOptions {
         viewport,
         renderer: full_ui_renderer(),
@@ -417,34 +436,6 @@ fn run_full_ui(initial_tab: models::Tab) -> anyhow::Result<()> {
         native_options,
         Box::new(move |cc| {
             ui::theme::apply(&cc.egui_ctx);
-            #[cfg(target_os = "macos")]
-            let presentation = {
-                let presentation = match macos_panel::apply(cc, presentation) {
-                    Ok(()) => presentation,
-                    Err(error) => {
-                        tracing::warn!(%error, "Could not attach the menu bar panel; opening a regular window");
-                        macos_panel::apply(cc, macos_panel::Presentation::Window)?;
-                        macos_panel::Presentation::Window
-                    }
-                };
-                cc.egui_ctx
-                    .send_viewport_cmd(egui::ViewportCommand::Visible(true));
-                cc.egui_ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
-                presentation
-            };
-            #[cfg(target_os = "macos")]
-            let reopen_registration = match macos_reopen::install_for_ui(tray_tx.clone()) {
-                Ok(registration) => Some(registration),
-                Err(error) => {
-                    tracing::warn!(%error, "Could not register reopening for the menu bar panel");
-                    None
-                }
-            };
-            #[cfg(target_os = "macos")]
-            let shortcuts = desktop_shortcuts::AccountShortcuts::install(
-                tray_tx.clone(),
-                Some(cc.egui_ctx.clone()),
-            );
             spawn_full_ui_control_reader(tray_tx, cc.egui_ctx.clone())?;
             let app = app::AutoLoginApp::new(
                 worker_tx,
@@ -456,14 +447,6 @@ fn run_full_ui(initial_tab: models::Tab) -> anyhow::Result<()> {
                 initial_tab,
             )
             .with_storage_recovery_state(storage_recovery_ready);
-            #[cfg(target_os = "macos")]
-            let app = app
-                .with_desktop_shortcuts(shortcuts)
-                .with_macos_presentation(presentation)
-                .with_macos_window_observers(
-                    reopen_registration,
-                    macos_panel::PanelFocusObserver::install(cc, cc.egui_ctx.clone())?,
-                );
             Ok(Box::new(app))
         }),
     );
@@ -471,15 +454,14 @@ fn run_full_ui(initial_tab: models::Tab) -> anyhow::Result<()> {
     result.map_err(|e| anyhow::anyhow!("EFrame error: {:?}", e))
 }
 
+#[cfg(not(target_os = "macos"))]
 fn full_ui_renderer() -> eframe::Renderer {
-    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    #[cfg(target_os = "windows")]
     {
-        // AppKit can detach an ordered-out window from its OpenGL context.
-        // Metal supports hiding and restoring the panel; Windows uses DX12.
         eframe::Renderer::Wgpu
     }
 
-    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    #[cfg(not(target_os = "windows"))]
     {
         eframe::Renderer::Glow
     }
@@ -587,6 +569,37 @@ fn read_full_ui_control_command(reader: &mut impl BufRead) -> std::io::Result<Fu
     }
 }
 
+// The settings child owns its window and pending edits. Losing the transport
+// ends this reader; only an explicit Exit asks the window owner to quit.
+fn serve_full_ui_controls(
+    reader: &mut impl BufRead,
+    writer: &mut impl Write,
+    mut apply: impl FnMut(FullUiControlRead) -> bool,
+) -> std::io::Result<()> {
+    use FullUiControlRead::*;
+    loop {
+        let command = match read_full_ui_control_command(reader)? {
+            EndOfStream => return Ok(()),
+            Invalid => {
+                tracing::warn!("Rejected invalid full UI control command");
+                continue;
+            }
+            command => command,
+        };
+        // Acknowledge a presentation only after its owner has applied it.
+        if !apply(command) || command == Exit {
+            return Ok(());
+        }
+        if let Show(tab) = command {
+            if let Ok(line) = full_ui_control_message(tab) {
+                writer.write_all(line)?;
+                writer.flush()?;
+            }
+        }
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
 fn spawn_full_ui_control_reader(
     tray_tx: StdSender<tray::TrayCommand>,
     egui_ctx: egui::Context,
@@ -594,118 +607,51 @@ fn spawn_full_ui_control_reader(
     std::thread::Builder::new()
         .name("full-ui-control".to_string())
         .spawn(move || {
-            let stdin = std::io::stdin();
-            let mut reader = BufReader::new(stdin.lock());
-            let mut writer = std::io::stdout();
-            loop {
-                match read_full_ui_control_command(&mut reader) {
-                    #[cfg(target_os = "macos")]
-                    Ok(FullUiControlRead::ToggleMacosPanel(press, anchor)) => {
-                        if tray_tx
-                            .send(tray::TrayCommand::ToggleMacosPanel(press, anchor))
-                            .is_err()
-                        {
-                            break;
-                        }
-                        egui_ctx.request_repaint();
-                    }
-                    #[cfg(target_os = "macos")]
-                    Ok(FullUiControlRead::MacosPresentation(presentation)) => {
-                        if tray_tx
-                            .send(tray::TrayCommand::SetMacosPresentation(presentation))
-                            .is_err()
-                        {
-                            break;
-                        }
-                        egui_ctx.request_repaint();
-                    }
-                    Ok(FullUiControlRead::Show(models::Tab::Accounts)) => {
-                        if !dispatch_full_ui_presentation(
-                            &tray_tx,
-                            &egui_ctx,
-                            models::Tab::Accounts,
-                            &mut writer,
-                        ) {
-                            break;
-                        }
-                    }
-                    Ok(FullUiControlRead::Show(models::Tab::Settings)) => {
-                        if !dispatch_full_ui_presentation(
-                            &tray_tx,
-                            &egui_ctx,
-                            models::Tab::Settings,
-                            &mut writer,
-                        ) {
-                            break;
-                        }
-                    }
-                    Ok(FullUiControlRead::Exit) => {
-                        let _ = dispatch_full_ui_exit(&tray_tx, &egui_ctx);
-                        break;
-                    }
-                    #[cfg(feature = "diagnostics-ui")]
-                    Ok(FullUiControlRead::Show(models::Tab::Diagnose)) => {
-                        tracing::warn!("Rejected unsupported full UI control tab");
-                    }
-                    Ok(FullUiControlRead::Invalid) => {
-                        tracing::warn!("Rejected invalid full UI control command");
-                    }
-                    Ok(FullUiControlRead::EndOfStream) => break,
-                    Err(error) => {
-                        tracing::warn!(%error, "Full UI control channel failed");
-                        break;
-                    }
-                }
+            let result = serve_full_ui_controls(
+                &mut std::io::stdin().lock(),
+                &mut std::io::stdout(),
+                |command| apply_egui_control(command, &tray_tx, &egui_ctx),
+            );
+            if let Err(error) = result {
+                tracing::warn!(%error, "Full UI control channel failed");
             }
         })?;
     Ok(())
 }
 
-fn dispatch_full_ui_exit(tray_tx: &StdSender<tray::TrayCommand>, egui_ctx: &egui::Context) -> bool {
-    if tray_tx.send(tray::TrayCommand::Exit).is_err() {
-        return false;
-    }
-    egui_ctx.request_repaint();
-    true
-}
-
-fn dispatch_full_ui_presentation(
+#[cfg(any(test, not(target_os = "macos")))]
+fn apply_egui_control(
+    command: FullUiControlRead,
     tray_tx: &StdSender<tray::TrayCommand>,
     egui_ctx: &egui::Context,
-    tab: models::Tab,
-    writer: &mut impl Write,
 ) -> bool {
-    let (acknowledgement_tx, acknowledgement_rx) = std_channel();
-    let command = match tab {
-        models::Tab::Accounts => tray::TrayCommand::PresentAccounts(acknowledgement_tx),
-        models::Tab::Settings => tray::TrayCommand::PresentSettings(acknowledgement_tx),
-        #[cfg(feature = "diagnostics-ui")]
-        models::Tab::Diagnose => return false,
+    use FullUiControlRead::*;
+    let (action, acknowledgement) = match command {
+        Show(tab) => {
+            let (sent, received) = std_channel();
+            let action = match tab {
+                models::Tab::Accounts => tray::TrayCommand::PresentAccounts(sent),
+                models::Tab::Settings => tray::TrayCommand::PresentSettings(sent),
+                #[cfg(feature = "diagnostics-ui")]
+                models::Tab::Diagnose => return false,
+            };
+            (action, Some(received))
+        }
+        #[cfg(target_os = "macos")]
+        MacosPresentation(mode) => (tray::TrayCommand::SetMacosPresentation(mode), None),
+        #[cfg(target_os = "macos")]
+        ToggleMacosPanel(press, anchor) => {
+            (tray::TrayCommand::ToggleMacosPanel(press, anchor), None)
+        }
+        Exit => (tray::TrayCommand::Exit, None),
+        EndOfStream | Invalid => return false,
     };
-    if tray_tx.send(command).is_err() {
+    if tray_tx.send(action).is_err() {
         return false;
     }
     egui_ctx.request_repaint();
-
-    // A Keychain operation or system prompt can legitimately keep the UI
-    // thread busy for an arbitrary amount of time. The control reader is not
-    // the process owner, so it must never turn that delay into a process exit.
-    if acknowledgement_rx.recv().is_err() {
-        return false;
-    }
-
-    let Ok(response) = full_ui_control_message(tab) else {
-        return false;
-    };
-    if writer
-        .write_all(response)
-        .and_then(|()| writer.flush())
-        .is_err()
-    {
-        tracing::warn!("Full UI presentation acknowledgement channel failed");
-        return false;
-    }
-    true
+    // A system permission prompt may legitimately keep the UI busy.
+    acknowledgement.is_none_or(|rx| rx.recv().is_ok())
 }
 
 fn send_full_ui_presentation(child: &mut Child, tab: models::Tab) -> anyhow::Result<()> {
@@ -807,23 +753,24 @@ fn sync_startup_auto_start_with(
 }
 
 fn load_full_ui_config() -> StartupConfig {
-    let mut config = match storage::load_config() {
-        Ok(config) => config,
-        Err(error) => {
-            tracing::error!(%error, "Config could not be loaded safely; settings remain blocked");
-            return blocked_startup_config();
-        }
-    };
+    read_full_ui_config().unwrap_or_else(|error| {
+        tracing::error!(%error, "Config could not be loaded safely; settings remain blocked");
+        blocked_startup_config()
+    })
+}
+
+fn read_full_ui_config() -> anyhow::Result<StartupConfig> {
+    let mut config = storage::load_config()?;
     let auto_start_enabled = autostart::is_enabled();
     if config.settings.auto_start != auto_start_enabled {
         config.settings.auto_start = auto_start_enabled;
     }
     let storage_recovery_ready = matches!(storage::pending_storage_recovery_is_clear(), Ok(true))
         && matches!(storage::storage_recovery_block_is_clear(), Ok(true));
-    StartupConfig {
+    Ok(StartupConfig {
         config,
         storage_recovery_ready,
-    }
+    })
 }
 
 fn blocked_startup_config() -> StartupConfig {
@@ -3701,9 +3648,9 @@ fn load_icon() -> anyhow::Result<egui::IconData> {
 #[cfg(test)]
 mod tests {
     use super::{
-        acquire_authorized_settings_session_with, build_background_runtime, dispatch_full_ui_exit,
+        acquire_authorized_settings_session_with, build_background_runtime,
         fill_result_label, finish_startup_storage_recovery_after_journals_with_ops,
-        full_ui_command, full_ui_control_message, full_ui_renderer, initial_tab_arg,
+        full_ui_command, full_ui_control_message, initial_tab_arg,
         publish_initial_monitor_status, read_full_ui_control_command, send_full_ui_presentation,
         spawn_full_ui_ack_reader, std_channel, sync_startup_auto_start_with, tokio_channel,
         FullUiControlRead, LightweightSupervisor, MonitorControlState, SettingsPresentationPhase,
@@ -4259,11 +4206,55 @@ mod tests {
     }
 
     #[test]
+    fn closing_the_presentation_pipe_does_not_close_the_editor() {
+        use FullUiControlRead::*;
+        let show = Show(crate::models::Tab::Accounts);
+        for (stream, expected) in [
+            ("show:accounts\n", vec![show]),
+            (
+                "invalid\nshow:accounts\nexit\nshow:settings\n",
+                vec![show, Exit],
+            ),
+        ] {
+            let mut applied = Vec::new();
+            let mut replies = Vec::new();
+            super::serve_full_ui_controls(&mut Cursor::new(stream), &mut replies, |command| {
+                applied.push(command);
+                true
+            })
+            .unwrap();
+            assert_eq!(applied, expected);
+            assert_eq!(replies, super::FULL_UI_CONTROL_SHOW_ACCOUNTS);
+        }
+
+        let mut applied = Vec::new();
+        let mut closed = std::io::Cursor::new(&mut [][..]);
+        let result = super::serve_full_ui_controls(
+            &mut Cursor::new("show:accounts\nexit\n"),
+            &mut closed,
+            |command| {
+                applied.push(command);
+                true
+            },
+        );
+        assert_eq!(result.unwrap_err().kind(), std::io::ErrorKind::WriteZero);
+        assert_eq!(applied, [show]);
+        let mut replies = Vec::new();
+        super::serve_full_ui_controls(&mut Cursor::new("show:accounts\n"), &mut replies, |_| false)
+            .unwrap();
+        assert!(replies.is_empty());
+    }
+
+    #[test]
     fn full_ui_exit_control_dispatches_to_the_ui_owner() {
         let (tray_tx, tray_rx) = std_channel();
         let ctx = egui::Context::default();
 
-        assert!(dispatch_full_ui_exit(&tray_tx, &ctx));
+        assert!(super::apply_egui_control(
+            FullUiControlRead::Exit,
+            &tray_tx,
+            &ctx
+        ));
         assert!(matches!(tray_rx.try_recv(), Ok(TrayCommand::Exit)));
     }
 
@@ -4603,22 +4594,28 @@ mod tests {
             .find("single_instance::FullUiInstanceGuard::acquire()")
             .unwrap();
         let config_load = body.find("load_full_ui_config()").unwrap();
-        let ui_start = body.find("eframe::run_native(").unwrap();
+        let ui_start = body
+            .find(if cfg!(target_os = "macos") {
+                "macos_native_ui::run("
+            } else {
+                "eframe::run_native("
+            })
+            .unwrap();
         assert!(authorization < full_ui_guard);
         assert!(full_ui_guard < config_load);
         assert!(config_load < ui_start);
     }
 
-    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    #[cfg(target_os = "windows")]
     #[test]
-    fn macos_and_windows_full_ui_use_the_native_gpu_backend() {
-        assert_eq!(full_ui_renderer(), eframe::Renderer::Wgpu);
+    fn windows_full_ui_uses_the_native_gpu_backend() {
+        assert_eq!(super::full_ui_renderer(), eframe::Renderer::Wgpu);
     }
 
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     #[test]
     fn other_platforms_keep_the_existing_glow_renderer() {
-        assert_eq!(full_ui_renderer(), eframe::Renderer::Glow);
+        assert_eq!(super::full_ui_renderer(), eframe::Renderer::Glow);
     }
 
     #[cfg(target_os = "windows")]

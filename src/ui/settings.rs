@@ -442,20 +442,7 @@ fn start_background_save_with_deferred_sync(
                         Ok(true)
                     ) && matches!(crate::storage::storage_recovery_block_is_clear(), Ok(true))
                 },
-                move || {
-                    save_settings_transaction(
-                        &current_config,
-                        settings_draft,
-                        autostart::set_enabled,
-                        crate::storage::begin_storage_mode_migration_journal,
-                        crate::storage::migrate_storage_mode,
-                        crate::storage::save_config,
-                        crate::storage::rollback_storage_mode_migration,
-                        crate::storage::commit_storage_mode_migration,
-                        crate::storage::clear_pending_storage_operation,
-                        crate::storage::mark_storage_recovery_blocked,
-                    )
-                },
+                move || persist_settings(&current_config, settings_draft),
                 move || signal_storage_recovery_block(settings_window_mode),
             )
         },
@@ -592,7 +579,7 @@ where
     }
 }
 
-fn signal_storage_recovery_block(settings_window_mode: bool) -> anyhow::Result<()> {
+pub(crate) fn signal_storage_recovery_block(settings_window_mode: bool) -> anyhow::Result<()> {
     let persist_result = crate::storage::mark_storage_recovery_blocked();
     let signal_result = if settings_window_mode {
         single_instance::request_monitor_command(MonitorControlCommand::StorageRecoveryBlocked)
@@ -759,6 +746,94 @@ struct SettingsSaveTransactionResult {
     applied: bool,
     storage_mode_changed: bool,
     recovery_pending: bool,
+}
+
+fn persist_settings(config: &AppConfig, draft: AppSettings) -> SettingsSaveTransactionResult {
+    save_settings_transaction(
+        config,
+        draft,
+        autostart::set_enabled,
+        crate::storage::begin_storage_mode_migration_journal,
+        crate::storage::migrate_storage_mode,
+        crate::storage::save_config,
+        crate::storage::rollback_storage_mode_migration,
+        crate::storage::commit_storage_mode_migration,
+        crate::storage::clear_pending_storage_operation,
+        crate::storage::mark_storage_recovery_blocked,
+    )
+}
+
+/// Use the same quiescence, journal and recovery protocol for AppKit's serial command worker.
+#[cfg(target_os = "macos")]
+pub(crate) fn save_from_native(
+    config: &AppConfig,
+    draft: AppSettings,
+) -> (AppConfig, String, bool) {
+    let result = run_settings_save_job(
+        SettingsMutationGuard::for_supervised_native_worker(),
+        true,
+        single_instance::request_settings_mutation_begin,
+        single_instance::request_config_reload,
+        || {
+            matches!(
+                crate::storage::pending_storage_recovery_is_clear(),
+                Ok(true)
+            ) && matches!(crate::storage::storage_recovery_block_is_clear(), Ok(true))
+        },
+        || persist_native_settings_if_current(config, draft, crate::read_full_ui_config()),
+        || signal_storage_recovery_block(true),
+    );
+    match result {
+        SettingsSaveCompletion::BeginFailed => {
+            crate::ui::accounts::native::block_mutations_for(
+                SETTINGS_BEGIN_FAILED_REASON.to_owned(),
+                false,
+            );
+            (config.clone(), String::new(), false)
+        }
+        SettingsSaveCompletion::Finished {
+            result,
+            blocked_reason,
+            recovery_pending,
+            recovery_signal_confirmed,
+        } => {
+            if let Some(reason) = blocked_reason {
+                crate::ui::accounts::native::block_mutations_for(reason, recovery_pending);
+            }
+            // Clean rejections and post-commit failures each supply the same
+            // authoritative settings and the same message as the Rust UI.
+            (
+                result.config,
+                result.status,
+                recovery_pending && !recovery_signal_confirmed,
+            )
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn persist_native_settings_if_current(
+    previous: &AppConfig,
+    draft: AppSettings,
+    current: anyhow::Result<crate::StartupConfig>,
+) -> SettingsSaveTransactionResult {
+    let Ok(current) = current else {
+        return rejected_with_recovery_pending(
+            previous,
+            previous.settings.clone(),
+            "Could not read the saved settings. Try again.".into(),
+            false,
+        );
+    };
+    if !current.storage_recovery_ready || current.config != *previous {
+        return rejected_with_config(
+            current.config,
+            draft,
+            "Configuration changed. Reopen Settings and try again.".into(),
+            !current.storage_recovery_ready,
+        );
+    }
+    persist_settings(&current.config, draft)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1124,6 +1199,33 @@ mod tests {
     use std::time::Duration;
     use tokio::sync::mpsc::channel as tokio_channel;
 
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn native_settings_preserve_visible_accounts_when_final_read_fails() {
+        let mut config = AppConfig::default();
+        config.accounts.push(Account::new("fixture@example.test"));
+        let mut draft = config.settings.clone();
+        draft.start_minimized = !draft.start_minimized;
+        let result = super::persist_native_settings_if_current(
+            &config,
+            draft,
+            Err(anyhow::anyhow!("Fixture read failure")),
+        );
+        assert_eq!(result.config, config);
+        assert_eq!(result.settings_draft, config.settings);
+        assert!(!result.applied);
+        assert!(!result.recovery_pending);
+        let blocked = super::persist_native_settings_if_current(
+            &config,
+            config.settings.clone(),
+            Ok(crate::StartupConfig {
+                config: config.clone(),
+                storage_recovery_ready: false,
+            }),
+        );
+        assert!(!blocked.applied && blocked.recovery_pending);
+    }
+
     #[test]
     fn settings_navigation_switches_visible_preferences_without_saving() {
         let ctx = egui::Context::default();
@@ -1252,7 +1354,7 @@ mod tests {
             for click_label in [true, false] {
                 let ctx = egui::Context::default();
                 let mut checked = false;
-                let mut frame = |events| {
+                let frame = |checked: &mut bool, events| {
                     let mut result = None;
                     let input = egui::RawInput {
                         screen_rect: Some(egui::Rect::from_min_size(
@@ -1264,13 +1366,13 @@ mod tests {
                     };
                     let _ = ctx.run_ui(input, |ui| {
                         let row = ui.add_enabled_ui(enabled, |ui| {
-                            super::preference_switch(ui, &mut checked, "Open at Login", "")
+                            super::preference_switch(ui, checked, "Open at Login", "")
                         });
-                        result = Some((row.response.rect, row.inner, checked));
+                        result = Some((row.response.rect, row.inner, *checked));
                     });
                     result.unwrap()
                 };
-                let (rect, _, _) = frame(vec![]);
+                let (rect, _, _) = frame(&mut checked, vec![]);
                 let x = if click_label {
                     rect.left() + 8.0
                 } else {
@@ -1283,13 +1385,23 @@ mod tests {
                     pressed,
                     modifiers: egui::Modifiers::NONE,
                 };
-                let (_, changed, value) = frame(vec![egui::Event::PointerMoved(pos), button(true)]);
+                let (_, changed, value) = frame(
+                    &mut checked,
+                    vec![egui::Event::PointerMoved(pos), button(true)],
+                );
                 assert!(!changed && !value);
-                let (_, changed, value) = frame(vec![button(false)]);
+                let (_, changed, value) = frame(&mut checked, vec![button(false)]);
                 let toggled = enabled && !click_label;
                 assert_eq!((changed, value), (toggled, toggled));
-                let (_, changed, value) = frame(vec![]);
+                let (_, changed, value) = frame(&mut checked, vec![]);
                 assert_eq!((changed, value), (false, toggled));
+                if toggled {
+                    frame(&mut checked, vec![button(true)]);
+                    checked = false;
+                    frame(&mut checked, vec![]);
+                    let (_, changed, value) = frame(&mut checked, vec![button(false)]);
+                    assert!(changed && value, "a held press toggles the refreshed value");
+                }
             }
         }
     }

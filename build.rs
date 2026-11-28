@@ -41,6 +41,7 @@ const HOSTED_BUILD_ENV: &[(&str, &str)] = &[
 
 fn main() {
     if env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos") {
+        build_swift_ui();
         let bridge = "src/macos_lock_screen_capture.m";
         println!("cargo:rerun-if-changed={bridge}");
         println!("cargo:rerun-if-changed=src/macos_masked_field.h");
@@ -57,6 +58,7 @@ fn main() {
             .file("src/macos_guest_viewport.m")
             .file("src/macos_model_cache_watch.m")
             .file("src/macos_vm_mouse.m")
+            .file("macos/NativeUI/Password.m")
             .flag("-fobjc-arc")
             .flag("-fblocks")
             .compile("waal_lock_screen_capture");
@@ -139,6 +141,15 @@ fn main() {
             include_str!("macos/BundleName.txt").trim(),
         )
     };
+    let app_name = if env::var_os("CARGO_FEATURE_NATIVE_UI_PREVIEW").is_some() {
+        assert!(
+            env::var("PROFILE").as_deref() != Ok("release"),
+            "The isolated UI preview is a local debug build"
+        );
+        "WindowsAppAutoLoginPreview"
+    } else {
+        app_name
+    };
     let trusted_bundle_path = format!("/Applications/{bundle_name}.app");
     let development_bundle_path =
         development_bundle_path(&macos_identity, &macos_team_id, bundle_name);
@@ -168,6 +179,82 @@ fn main() {
         &windows_authenticode_cert_sha256,
         &release_provenance,
     );
+}
+
+fn build_swift_ui() {
+    use std::process::Command;
+    let root = Path::new("macos/NativeUI");
+    let out = PathBuf::from(env::var_os("OUT_DIR").expect("OUT_DIR"));
+    let obj = out.join("AutoLoginUI.o");
+    let target = match env::var("CARGO_CFG_TARGET_ARCH").as_deref() {
+        Ok("aarch64") => "arm64-apple-macos11.0",
+        Ok("x86_64") => "x86_64-apple-macos11.0",
+        _ => panic!("unsupported macOS architecture"),
+    };
+    println!("cargo:rerun-if-changed={}", root.display());
+    let mut cmd = Command::new("/usr/bin/xcrun");
+    cmd.args([
+        "--sdk",
+        "macosx",
+        "swiftc",
+        "-O",
+        "-whole-module-optimization",
+        "-parse-as-library",
+        "-module-name",
+        "AutoLoginUI",
+        "-emit-object",
+        "-target",
+        target,
+        "-import-objc-header",
+    ])
+    .arg(root.join("NativeCore.h"));
+    if env::var_os("CARGO_FEATURE_DIAGNOSTICS_UI").is_some() {
+        cmd.args(["-D", "WAAL_DIAGNOSTICS"]);
+    }
+    for source in [
+        "Accounts.swift",
+        "Diagnostics.swift",
+        "NativeControls.swift",
+        "NativeChoicePopup.swift",
+        "NativeTheme.swift",
+        "NativeLabelSelection.swift",
+        "Settings.swift",
+        "PhoneWizard.swift",
+        "NativeCore.swift",
+        "Panel.swift",
+    ] {
+        cmd.arg(root.join(source));
+    }
+    assert!(
+        cmd.arg("-o")
+            .arg(&obj)
+            .status()
+            .expect("compile Swift interface")
+            .success(),
+        "could not compile the AppKit interface"
+    );
+    // Keep the interface in the signed Rust executable. Rust-only tools and unit tests
+    // pull the object from the archive only when they reference the native UI.
+    let archive = out.join("libwaal_native_ui.a");
+    assert!(Command::new("/usr/bin/xcrun")
+        .args(["libtool", "-static", "-o"])
+        .arg(&archive)
+        .arg(&obj)
+        .status()
+        .expect("archive Swift object")
+        .success());
+    println!("cargo:rustc-link-search=native={}", out.display());
+    println!("cargo:rustc-link-lib=static=waal_native_ui");
+    let swift = Command::new("/usr/bin/xcrun")
+        .args(["--find", "swiftc"])
+        .output()
+        .expect("find Swift runtime");
+    assert!(swift.status.success());
+    let tool = PathBuf::from(std::str::from_utf8(&swift.stdout).unwrap().trim());
+    let runtime = tool.parent().unwrap().join("../lib/swift/macosx");
+    println!("cargo:rustc-link-search=native={}", runtime.display());
+    println!("cargo:rustc-link-search=native=/usr/lib/swift");
+    println!("cargo:rustc-link-arg=-Wl,-rpath,/usr/lib/swift");
 }
 
 fn embed_windows_resources(icon: &Path) -> Result<(), Box<dyn Error>> {
