@@ -79,7 +79,7 @@ const SCREEN_RECORDING_PERMISSION_CACHE: &str = "locked_vm_screen_recording_perm
 const ACTION_ICON_SIZE: f32 = 16.0;
 const PASSWORD_ICON_SIZE: f32 = 18.0;
 const PASSWORD_EDITOR_ID_SALT: &str = "account_password_editor";
-const PASSWORD_EDITOR_MAX_BYTES: usize = 4096;
+pub(crate) const PASSWORD_EDITOR_MAX_BYTES: usize = 4096;
 const ACCOUNT_TOGGLE_BURST_QUIET_PERIOD: Duration = Duration::from_millis(75);
 const ACCOUNT_TOGGLE_BURST_MAX_COALESCE_PERIOD: Duration = Duration::from_millis(250);
 const ACCOUNT_TOGGLE_START_RETRY_DELAY: Duration = Duration::from_secs(1);
@@ -233,17 +233,20 @@ pub fn show(ui: &mut egui::Ui, app: &mut AutoLoginApp) -> f32 {
     }
 
     for (account_id, enabling) in std::mem::take(&mut row_actions.toggle_enabled) {
-        if let Some(account) = app
-            .config
-            .accounts
-            .iter()
-            .find(|account| account.id == account_id)
-        {
-            if let Some(error) = eager_account_toggle_validation_error(app, account, enabling) {
-                app.set_status(error);
-            } else {
-                request_background_account_toggle(app, ui.ctx(), account_id, enabling);
+        match unique_account_index(&app.config.accounts, &account_id) {
+            Ok(Some(index)) => {
+                if let Some(error) = eager_account_toggle_validation_error(
+                    app,
+                    &app.config.accounts[index],
+                    enabling,
+                ) {
+                    app.set_status(error);
+                } else {
+                    request_background_account_toggle(app, ui.ctx(), account_id, enabling);
+                }
             }
+            Ok(None) => (),
+            Err(message) => app.set_status(message),
         }
     }
 
@@ -312,6 +315,24 @@ pub(crate) struct AccountToggleIntent {
     enabled: bool,
 }
 
+impl AccountToggleIntent {
+    fn needs_processing(&self, accounts: &[Account]) -> bool {
+        match unique_account_index(accounts, &self.account_id) {
+            Ok(Some(index)) => accounts[index].enabled != self.enabled,
+            Ok(None) => false,
+            // Let the batch report an invalid identity at this click's position.
+            Err(_) => true,
+        }
+    }
+
+    fn pending_after_failure(&self, accounts: &[Account]) -> bool {
+        accounts
+            .iter()
+            .find(|row| row.id == self.account_id)
+            .is_some_and(|row| row.enabled != self.enabled)
+    }
+}
+
 pub(crate) struct PendingAccountToggle {
     receiver: Receiver<AccountToggleCompletion>,
     intent_sender: SyncSender<AccountToggleIntent>,
@@ -325,7 +346,7 @@ pub(crate) enum AccountTransactionIntent {
     Save {
         sequence: u64,
         account: Account,
-        was_existing: bool,
+        original: Option<Box<Account>>,
         password: Option<Zeroizing<String>>,
     },
     Delete {
@@ -513,12 +534,8 @@ fn projected_account_enabled(app: &AutoLoginApp, account: &Account) -> bool {
 }
 
 fn projected_account_enabled_states(app: &AutoLoginApp) -> HashMap<AccountId, bool> {
-    let mut states: HashMap<AccountId, bool> = app
-        .config
-        .accounts
-        .iter()
-        .map(|account| (account.id.clone(), account.enabled))
-        .collect();
+    // Only pending changes override a row. Legacy rows can share an ID and
+    // still have different saved states.
     let mut latest_intents: HashMap<&str, (u64, bool)> = HashMap::new();
     let active_intents = app
         .pending_account_toggle
@@ -533,12 +550,10 @@ fn projected_account_enabled_states(app: &AutoLoginApp) -> HashMap<AccountId, bo
             *latest = (intent.sequence, intent.enabled);
         }
     }
-    for (account_id, (_, enabled)) in latest_intents {
-        if let Some(state) = states.get_mut(account_id) {
-            *state = enabled;
-        }
-    }
-    states
+    latest_intents
+        .into_iter()
+        .map(|(account_id, (_, enabled))| (account_id.to_owned(), enabled))
+        .collect()
 }
 
 fn projected_enabled_email_conflict(
@@ -764,13 +779,8 @@ where
         app.account_toggle_start_retry_at = None;
     }
 
-    app.queued_account_toggles.retain(|intent| {
-        app.config
-            .accounts
-            .iter()
-            .find(|account| account.id == intent.account_id)
-            .is_some_and(|account| account.enabled != intent.enabled)
-    });
+    app.queued_account_toggles
+        .retain(|intent| intent.needs_processing(&app.config.accounts));
     if app.queued_account_toggles.is_empty() {
         if app.account_toggle_failure_status_sequence.take().is_some() {
             app.status_message = None;
@@ -832,14 +842,7 @@ where
                         intent_receiver,
                         ACCOUNT_TOGGLE_BURST_QUIET_PERIOD,
                         ACCOUNT_TOGGLE_BURST_MAX_COALESCE_PERIOD,
-                        |config, intent| {
-                            let Some(idx) = config
-                                .accounts
-                                .iter()
-                                .position(|account| account.id == intent.account_id)
-                            else {
-                                return Err("Account no longer exists".to_string());
-                            };
+                        |config, idx, intent| {
                             let account = &config.accounts[idx];
                             validate_authoritative_account_toggle(config, account, intent.enabled)?;
                             toggle_account_transaction(
@@ -1153,13 +1156,7 @@ fn poll_background_account_toggle_with<S, A, B>(
                 if failed_sequence == Some(intent.sequence) {
                     continue;
                 }
-                let target_is_current = app
-                    .config
-                    .accounts
-                    .iter()
-                    .find(|account| account.id == intent.account_id)
-                    .is_none_or(|account| account.enabled == intent.enabled);
-                if !target_is_current {
+                if intent.pending_after_failure(&app.config.accounts) {
                     record_queued_account_toggle_intent(app, intent);
                 }
             }
@@ -1377,29 +1374,16 @@ fn execute_account_transaction(
     match intent {
         AccountTransactionIntent::Save {
             account,
-            was_existing,
+            original,
             password,
             ..
         } => {
-            let exists_now = config
-                .accounts
-                .iter()
-                .any(|existing| existing.id == account.id);
-            if was_existing && !exists_now {
+            if let Err(status) =
+                validate_save_snapshot(&account.id, original.as_deref(), &config.accounts)
+            {
                 return AccountTransactionResult {
                     config,
-                    status: Some("Account no longer exists".to_string()),
-                    applied: false,
-                    refresh_passwords: false,
-                    recovery_pending: false,
-                };
-            }
-            if !was_existing && exists_now {
-                return AccountTransactionResult {
-                    config,
-                    status: Some(
-                        "The account could not be added because it already exists".to_string(),
-                    ),
+                    status: Some(status.to_owned()),
                     applied: false,
                     refresh_passwords: false,
                     recovery_pending: false,
@@ -1414,10 +1398,6 @@ fn execute_account_transaction(
                     recovery_pending: false,
                 };
             }
-            let existing = config
-                .accounts
-                .iter()
-                .find(|existing| existing.id == account.id);
             #[cfg(target_os = "macos")]
             if let Err(message) = validate_desktop_shortcut(&account, &config.accounts) {
                 return AccountTransactionResult {
@@ -1428,36 +1408,23 @@ fn execute_account_transaction(
                     recovery_pending: false,
                 };
             }
-            let effective_enabled = existing.map_or(account.enabled, |existing| existing.enabled);
-            if effective_enabled
-                && config.accounts.iter().any(|other| {
-                    other.id != account.id
-                        && enabled_account_conflicts_with_candidate(other, account.username.trim())
-                })
-            {
+            if let Err(message) = validate_save_credentials(
+                &account,
+                &config.accounts,
+                original.is_some(),
+                password.as_ref().is_some_and(|secret| !secret.is_empty()),
+                |saved| saved.enabled,
+            ) {
                 return AccountTransactionResult {
                     config,
-                    status: Some("An enabled account with this email already exists".to_string()),
-                    applied: false,
-                    refresh_passwords: false,
-                    recovery_pending: false,
-                };
-            }
-            let previous_password_saved =
-                existing.is_some_and(|existing| existing.has_saved_password);
-            if (!exists_now || (effective_enabled && !previous_password_saved))
-                && password.as_ref().is_none_or(|password| password.is_empty())
-            {
-                return AccountTransactionResult {
-                    config,
-                    status: Some("Password is required".to_string()),
+                    status: Some(message.to_owned()),
                     applied: false,
                     refresh_passwords: false,
                     recovery_pending: false,
                 };
             }
             let mut state = AccountSaveTransactionState::new(config, password);
-            let applied = save_edited_account_transaction(&mut state, &account, exists_now);
+            let applied = save_edited_account_transaction(&mut state, &account, original.is_some());
             AccountTransactionResult {
                 config: state.config,
                 status: state.status_message.map(|(status, _)| status),
@@ -1467,22 +1434,9 @@ fn execute_account_transaction(
             }
         }
         AccountTransactionIntent::Delete { account_id, .. } => {
-            let Some(idx) = config
-                .accounts
-                .iter()
-                .position(|account| account.id == account_id)
-            else {
-                return AccountTransactionResult {
-                    config,
-                    status: Some("Account no longer exists".to_string()),
-                    applied: false,
-                    refresh_passwords: false,
-                    recovery_pending: false,
-                };
-            };
             match delete_account_transaction(
                 &config,
-                idx,
+                &account_id,
                 begin_account_delete_journal,
                 mark_account_delete_committed_journal,
                 delete_account,
@@ -1659,7 +1613,7 @@ fn run_account_toggle_batch<T>(
     mut transaction: T,
 ) -> AccountToggleBatchResult
 where
-    T: FnMut(&AppConfig, &AccountToggleIntent) -> Result<ToggleAccountOutcome, String>,
+    T: FnMut(&AppConfig, usize, &AccountToggleIntent) -> Result<ToggleAccountOutcome, String>,
 {
     let mut intents = Vec::new();
     for intent in initial_intents {
@@ -1695,24 +1649,12 @@ where
         }
         let burst = std::mem::take(&mut intents);
         for intent in burst {
-            let Some(account) = config
-                .accounts
-                .iter()
-                .find(|account| account.id == intent.account_id)
-            else {
-                return AccountToggleBatchResult {
-                    config,
-                    status: Some("Account no longer exists".to_string()),
-                    applied,
-                    failed_intent: Some(intent),
-                    config_durability_warning,
-                    journal_cleanup_warning,
-                };
+            let change = match required_account_index(&config.accounts, &intent.account_id) {
+                Ok(index) if config.accounts[index].enabled == intent.enabled => continue,
+                Ok(index) => transaction(&config, index, &intent),
+                Err(message) => Err(message.to_owned()),
             };
-            if account.enabled == intent.enabled {
-                continue;
-            }
-            match transaction(&config, &intent) {
+            match change {
                 Ok(outcome) => {
                     config = outcome.config;
                     applied = true;
@@ -1834,7 +1776,7 @@ struct ToggleAccountOutcome {
 
 fn delete_account_transaction<J, M, D, C, R>(
     config: &AppConfig,
-    idx: usize,
+    id: &str,
     mut begin_delete_journal_op: J,
     mut commit_delete_journal_op: M,
     mut delete_account_op: D,
@@ -1848,9 +1790,8 @@ where
     C: FnMut(&AppConfig) -> anyhow::Result<()>,
     R: FnMut() -> anyhow::Result<()>,
 {
-    let Some(account) = config.accounts.get(idx).cloned() else {
-        return Err("Account no longer exists".to_string());
-    };
+    let idx = required_account_index(&config.accounts, id)?;
+    let account = config.accounts[idx].clone();
     let use_keyring = config.settings.use_keyring;
     if let Err(e) = begin_delete_journal_op(&account, use_keyring) {
         return Err(storage_prepare_failure_status(
@@ -2146,22 +2087,75 @@ pub(crate) fn open_desktop_by_shortcut(
     enter_account(ctx, app, account_id);
 }
 
-fn enter_account(ctx: &egui::Context, app: &mut AutoLoginApp, id: &str) {
-    let Some(account) = app.config.accounts.iter().find(|account| account.id == id) else {
-        return;
+fn unique_account_index(accounts: &[Account], id: &str) -> Result<Option<usize>, &'static str> {
+    if id.is_empty() {
+        return Err("Missing account ID");
+    }
+    let mut matching = accounts
+        .iter()
+        .enumerate()
+        .filter(|(_, account)| account.id == id);
+    let index = matching.next().map(|(index, _)| index);
+    if matching.next().is_some() {
+        return Err("This account cannot be identified uniquely");
+    }
+    Ok(index)
+}
+
+fn required_account_index(accounts: &[Account], id: &str) -> Result<usize, &'static str> {
+    unique_account_index(accounts, id)?.ok_or("Account no longer exists")
+}
+
+#[cfg(target_os = "macos")]
+enum DesktopSelection<'a> {
+    Open(crate::macos_ax::desktops::DesktopLaunch),
+    Edit(&'a Account),
+    Skip,
+}
+
+#[cfg(target_os = "macos")]
+fn select_desktop<'a>(
+    accounts: &'a [Account],
+    id: &str,
+    shortcut: Option<DesktopShortcut>,
+) -> Result<DesktopSelection<'a>, &'static str> {
+    let selected = match shortcut {
+        Some(chord) => crate::desktop_shortcuts::bound_account(accounts, id, chord),
+        None => unique_account_index(accounts, id)?.map(|index| &accounts[index]),
     };
-    if device_needs_setup(account) {
-        #[cfg(target_os = "macos")]
-        {
+    Ok(match selected {
+        None => DesktopSelection::Skip,
+        Some(account) if device_needs_setup(account) => DesktopSelection::Edit(account),
+        Some(account) => DesktopSelection::Open(
+            crate::macos_ax::desktops::DesktopLaunch::for_account(account, accounts),
+        ),
+    })
+}
+
+fn enter_account(ctx: &egui::Context, app: &mut AutoLoginApp, id: &str) {
+    #[cfg(target_os = "macos")]
+    let launch = match select_desktop(&app.config.accounts, id, None) {
+        Ok(DesktopSelection::Open(launch)) => launch,
+        Ok(DesktopSelection::Edit(account)) => {
             let focus_request = egui::Id::new(("focus_vm_target", &account.id));
             open_account_editor(ctx, app, account.clone());
             ctx.data_mut(|data| data.insert_temp(focus_request, true));
+            return;
         }
+        Ok(DesktopSelection::Skip) => return,
+        Err(message) => {
+            app.set_status(message);
+            return;
+        }
+    };
+    #[cfg(not(target_os = "macos"))]
+    let Some(account) = app.config.accounts.iter().find(|account| account.id == id) else {
+        return;
+    };
+    #[cfg(not(target_os = "macos"))]
+    if device_needs_setup(account) {
         return;
     }
-    #[cfg(target_os = "macos")]
-    let launch =
-        crate::macos_ax::desktops::DesktopLaunch::for_account(account, &app.config.accounts);
     #[cfg(not(target_os = "macos"))]
     let target = account.vm_target.clone();
     #[cfg(target_os = "windows")]
@@ -2478,6 +2472,10 @@ pub(crate) fn main_window_width(ctx: &egui::Context, accounts: &[Account]) -> f3
             })
             .fold(0.0_f32, f32::max)
     });
+    main_window_width_for_email(longest)
+}
+
+pub(crate) fn main_window_width_for_email(longest: f32) -> f32 {
     let margins = theme::tab_content_frame().total_margin().sum().x
         + 2.0 * (f32::from(ACCOUNT_ROW_PADDING) + theme::compact_frame().stroke.width);
     let avatar = ACCOUNT_TILE_SIZE + TABLE_SPACING;
@@ -2516,6 +2514,12 @@ fn open_account_editor(ctx: &egui::Context, app: &mut AutoLoginApp, account: Acc
         data.remove_by_type::<DeviceTask<DeviceChoices>>();
     });
     forget_password_editor_state(ctx, password_editor_id(&account.id));
+    app.account_editor_original = app
+        .config
+        .accounts
+        .iter()
+        .any(|saved| saved.id == account.id)
+        .then(|| Box::new(account.clone()));
     app.editing_account = Some(account);
     clear_temp_password(app);
     app.show_password = false;
@@ -2806,9 +2810,17 @@ fn show_delete_confirmation(
         return;
     };
 
-    let Some(account) = app.config.accounts.iter().find(|a| a.id == account_id) else {
-        app.confirm_delete_account = None;
-        return;
+    let account = match unique_account_index(&app.config.accounts, &account_id) {
+        Ok(Some(index)) => &app.config.accounts[index],
+        Ok(None) => {
+            app.confirm_delete_account = None;
+            return;
+        }
+        Err(message) => {
+            app.confirm_delete_account = None;
+            app.set_status(message);
+            return;
+        }
     };
 
     let frame = theme::glass_frame()
@@ -2873,11 +2885,7 @@ pub(crate) fn show_account_editor(ctx: &egui::Context, app: &mut AutoLoginApp) {
     let Some(mut account) = app.editing_account.take() else {
         return;
     };
-    let is_existing = app
-        .config
-        .accounts
-        .iter()
-        .any(|saved| saved.id == account.id);
+    let is_existing = app.account_editor_original.is_some();
     let title = if is_existing {
         "Edit Account"
     } else {
@@ -2943,6 +2951,7 @@ pub(crate) fn show_account_editor(ctx: &egui::Context, app: &mut AutoLoginApp) {
 
     if close_editor {
         // Omitting the child on the next root pass destroys its native window.
+        app.account_editor_original = None;
         app.account_editor_height = None;
         ctx.request_repaint_of(egui::ViewportId::ROOT);
     } else {
@@ -2956,6 +2965,13 @@ fn account_editor_contents(
     account: &mut Account,
     is_existing: bool,
 ) -> bool {
+    let window_focused = ui.input(|input| input.focused);
+    if app.show_password
+        && (!window_focused
+            || ui.input(|input| input.events.contains(&egui::Event::WindowFocused(false))))
+    {
+        app.show_password = false;
+    }
     #[cfg(target_os = "macos")]
     shortcut_editor::poll(ui.ctx(), account, &app.config.accounts);
     if !egui::Popup::is_any_open(ui.ctx())
@@ -3005,6 +3021,7 @@ fn account_editor_contents(
                 .visibility
                 .on_hover_text(tooltip)
                 .clicked()
+                && window_focused
             {
                 app.show_password = !app.show_password;
                 password_response.field.request_focus();
@@ -3093,7 +3110,7 @@ fn account_editor_contents(
             );
             let cancel = ui.add_sized([82.0, 30.0], theme::secondary_button("Cancel"));
             if save.clicked() {
-                match save_edited_account(app, ui.ctx(), account, is_existing) {
+                match save_edited_account(app, ui.ctx(), account) {
                     Ok(()) => return true,
                     Err(message) => {
                         ui.ctx()
@@ -3201,7 +3218,13 @@ fn account_editor_switch(
         .show(ui, |ui| {
             ui.spacing_mut().item_spacing.x = ACCOUNT_EDITOR_LABEL_ICON_GAP;
             toggle::labeled_switch(
-                ui, value, enabled, label, hint, toggle::SWITCH_SIZE.y, after_label,
+                ui,
+                value,
+                enabled,
+                label,
+                hint,
+                toggle::SWITCH_SIZE.y,
+                after_label,
             )
         })
         .inner
@@ -3781,11 +3804,76 @@ fn validate_desktop_shortcut(account: &Account, accounts: &[Account]) -> Result<
     Ok(())
 }
 
+// Each editor supplies its projected row-switch state. The worker repeats the
+// same validation under the mutation gate using only committed enabled states.
+fn validate_save_credentials(
+    account: &Account,
+    accounts: &[Account],
+    was_existing: bool,
+    has_password_input: bool,
+    enabled: impl Fn(&Account) -> bool,
+) -> Result<(), &'static str> {
+    let previous = accounts.iter().find(|saved| saved.id == account.id);
+    let effective_enabled = previous.map_or(account.enabled, &enabled);
+    if effective_enabled
+        && accounts.iter().any(|other| {
+            other.id != account.id
+                && enabled(other)
+                && other
+                    .username
+                    .trim()
+                    .eq_ignore_ascii_case(account.username.trim())
+        })
+    {
+        return Err("An enabled account with this email already exists");
+    }
+    let has_saved_password = previous.is_some_and(|saved| saved.has_saved_password);
+    if (!was_existing || (effective_enabled && !has_saved_password)) && !has_password_input {
+        return Err("Password is required");
+    }
+    Ok(())
+}
+
+// Check the snapshot of the account when the editor opened, both before taking
+// the password and once earlier queued edits have finished. A row toggle is
+// independent of the draft. Windows also preserves fields its form cannot edit.
+fn validate_save_snapshot(
+    id: &str,
+    original: Option<&Account>,
+    accounts: &[Account],
+) -> Result<(), &'static str> {
+    let mut matches = accounts.iter().filter(|saved| saved.id == id);
+    let current = matches.next();
+    if id.is_empty() || matches.next().is_some() {
+        return Err("This account cannot be identified uniquely");
+    }
+    match (original, current) {
+        (None, None) => Ok(()),
+        (Some(_), None) => Err("Account no longer exists"),
+        (None, Some(_)) => Err("The account could not be added because it already exists"),
+        (Some(original), Some(saved)) => {
+            if original.id == id && rebase_editor_enabled_state(original, Some(saved)) == *saved {
+                Ok(())
+            } else {
+                Err("This account changed. Reopen the editor.")
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn editor_remote_pc(account: &Account) -> Result<String, &'static str> {
+    if account.remote_pc.trim().is_empty() {
+        return Ok(String::new());
+    }
+    canonical_remote_pc(&account.remote_pc)
+        .ok_or("Read a valid Remote PC address from Windows App or clear the device selection.")
+}
+
 fn save_edited_account(
     app: &mut AutoLoginApp,
     ctx: &egui::Context,
     account: &Account,
-    is_existing: bool,
 ) -> Result<(), String> {
     if let Some(reason) = app.config_mutations_disabled_reason() {
         return Err(reason.to_owned());
@@ -3793,6 +3881,11 @@ fn save_edited_account(
     if account.username.trim().is_empty() {
         return Err("Email is required".to_owned());
     }
+    validate_save_snapshot(
+        &account.id,
+        app.account_editor_original.as_deref(),
+        &app.config.accounts,
+    )?;
     #[cfg(target_os = "macos")]
     {
         validate_desktop_shortcut(account, &app.config.accounts)?;
@@ -3809,38 +3902,14 @@ fn save_edited_account(
         }
     }
     #[cfg(target_os = "macos")]
-    let remote_pc = if account.remote_pc.trim().is_empty() {
-        String::new()
-    } else if let Some(host) = canonical_remote_pc(&account.remote_pc) {
-        host
-    } else {
-        return Err("Read a valid Remote PC address from Windows App or clear the device selection.".to_owned());
-    };
-    let effective_enabled = app
-        .config
-        .accounts
-        .iter()
-        .find(|existing| existing.id == account.id)
-        .map_or(account.enabled, |existing| {
-            projected_account_enabled(app, existing)
-        });
-    if effective_enabled
-        && projected_enabled_email_conflict(app, &account.id, account.username.trim())
-    {
-        return Err("An enabled account with this email already exists".to_owned());
-    }
-    let previous_password_saved = app
-        .config
-        .accounts
-        .iter()
-        .find(|existing| existing.id == account.id)
-        .map(|existing| existing.has_saved_password)
-        .unwrap_or(false);
-    if (!is_existing || (effective_enabled && !previous_password_saved))
-        && app.temp_password.is_empty()
-    {
-        return Err("Password is required".to_owned());
-    }
+    let remote_pc = editor_remote_pc(account)?;
+    validate_save_credentials(
+        account,
+        &app.config.accounts,
+        app.account_editor_original.is_some(),
+        !app.temp_password.is_empty(),
+        |saved| projected_account_enabled(app, saved),
+    )?;
 
     let password = if app.temp_password.is_empty() {
         None
@@ -3859,7 +3928,7 @@ fn save_edited_account(
                 remote_pc,
                 ..account.clone()
             },
-            was_existing: is_existing,
+            original: app.account_editor_original.clone(),
             password,
         });
     ctx.request_repaint();
@@ -4687,6 +4756,436 @@ mod tests {
         account_test_app_with_mode(config, false)
     }
 
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn keyboard_focus_order_in_account_views() {
+        use egui::accesskit::Role::{Button, CheckBox, ComboBox, PasswordInput, TextInput};
+
+        for page in ["accounts", "editor", "delete"] {
+            let ctx = egui::Context::default();
+            ctx.enable_accesskit();
+            crate::ui::theme::apply(&ctx);
+            let mut draft = Account::new("one@example.test");
+            let mut app = account_test_app(AppConfig {
+                accounts: vec![draft.clone(), Account::new("two@example.test")],
+                ..Default::default()
+            });
+            if page == "delete" {
+                app.confirm_delete_account = Some(draft.id.clone());
+            }
+            let mut render = |events| {
+                let input = egui::RawInput {
+                    events,
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(552.0, 700.0),
+                    )),
+                    ..Default::default()
+                };
+                ctx.run_ui(input, |ui| match page {
+                    "editor" => {
+                        super::account_editor_contents(ui, &mut app, &mut draft, true);
+                    }
+                    "delete" => super::show_delete_confirmation(ui, &mut app, &mut None),
+                    _ => {
+                        super::show(ui, &mut app);
+                    }
+                })
+            };
+            render(vec![]);
+            render(vec![]);
+            let order: &[_] = match page {
+                "accounts" => &[
+                    (Button, "Add Account"),
+                    (CheckBox, "Enable account one@example.test"),
+                    (Button, "Open desktop"),
+                    (Button, "Copy email"),
+                    (Button, "Edit account"),
+                    (Button, "Delete account"),
+                    (CheckBox, "Enable account two@example.test"),
+                    (Button, "Open desktop"),
+                    (Button, "Copy email"),
+                    (Button, "Edit account"),
+                    (Button, "Delete account"),
+                ],
+                "editor" => &[
+                    (TextInput, "one@example.test"),
+                    (PasswordInput, "Password"),
+                    (Button, "Show password"),
+                    (Button, "About VM device"),
+                    (ComboBox, "Choose device…"),
+                    (Button, "Record Shortcut"),
+                    (CheckBox, "Use iPhone"),
+                    (Button, "About Use iPhone"),
+                    (Button, "Save"),
+                    (Button, "Cancel"),
+                ],
+                "delete" => &[
+                    (Button, "Close dialog"),
+                    (Button, "Delete"),
+                    (Button, "Cancel"),
+                ],
+                _ => unreachable!(),
+            };
+            for (step, &(role, text)) in order.iter().chain(order).enumerate() {
+                render(vec![egui::Event::Key {
+                    key: egui::Key::Tab,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: egui::Modifiers::NONE,
+                }]);
+                let tree = render(vec![]).platform_output.accesskit_update.unwrap();
+                let (_, node) = tree
+                    .nodes
+                    .iter()
+                    .find(|(id, _)| *id == tree.focus)
+                    .unwrap_or_else(|| panic!("Missing focused control in {page} at step {step}"));
+                assert_eq!(
+                    (node.role(), node.label().or(node.value())),
+                    (role, Some(text)),
+                    "Unexpected focus in {page} at step {step}"
+                );
+            }
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn clicking_copy_releases_keyboard_focus_from_delete() {
+        use super::AccountActionIcon;
+        let ctx = egui::Context::default();
+        crate::ui::theme::apply(&ctx);
+        let render = |events| {
+            let mut copy = None;
+            let mut delete = None;
+            let _ = ctx.run_ui(
+                egui::RawInput {
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    ui.horizontal(|ui| {
+                        copy = Some(super::account_action_button(
+                            ui,
+                            AccountActionIcon::CopyEmail,
+                            true,
+                        ));
+                        delete = Some(super::account_action_button(
+                            ui,
+                            AccountActionIcon::Delete,
+                            true,
+                        ));
+                    });
+                },
+            );
+            (copy.unwrap(), delete.unwrap())
+        };
+        let (copy, delete) = render(vec![]);
+        delete.request_focus();
+        assert!(render(vec![]).1.has_focus());
+        let (copy, delete) = render(click(copy.rect.center()));
+        assert!(copy.clicked());
+        assert!(!delete.has_focus());
+        let space = egui::Event::Key {
+            key: egui::Key::Space,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        };
+        assert!(!render(vec![space]).1.clicked());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn arrow_keys_reach_account_switches_beyond_the_visible_rows() {
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        crate::ui::theme::apply(&ctx);
+        let mut app = account_test_app(AppConfig {
+            accounts: (1..=7)
+                .map(|n| Account::new(&format!("row{n}@example.test")))
+                .collect(),
+            ..Default::default()
+        });
+        let mut render = |key: Option<egui::Key>| {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(552.0, 420.0),
+                )),
+                events: key
+                    .into_iter()
+                    .map(|key| egui::Event::Key {
+                        key,
+                        physical_key: None,
+                        pressed: true,
+                        repeat: false,
+                        modifiers: egui::Modifiers::NONE,
+                    })
+                    .collect(),
+                ..Default::default()
+            };
+            ctx.run_ui(input, |ui| {
+                super::show(ui, &mut app);
+            })
+        };
+        render(None);
+        render(Some(egui::Key::Tab)); // Add Account
+        render(Some(egui::Key::Tab)); // first row's switch
+        for (key, row) in (2..=7)
+            .map(|row| (egui::Key::ArrowDown, row))
+            .chain((1..7).rev().map(|row| (egui::Key::ArrowUp, row)))
+        {
+            render(Some(key));
+            let tree = render(None).platform_output.accesskit_update.unwrap();
+            let (_, focused) = tree.nodes.iter().find(|(id, _)| *id == tree.focus).unwrap();
+            assert_eq!(
+                focused.label().unwrap(),
+                format!("Enable account row{row}@example.test")
+            );
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn email_deletion_uses_scalar_and_word_boundaries() {
+        use egui::{text::CCursor, text_selection::CCursorRange, Key, Modifiers};
+
+        let address = "one.two+work@example.test";
+        let cases = [
+            (
+                address,
+                25,
+                25,
+                Key::Backspace,
+                Modifiers::ALT,
+                "one.two+work@example.",
+            ),
+            (
+                address,
+                25,
+                25,
+                Key::W,
+                Modifiers::CTRL,
+                "one.two+work@example.",
+            ),
+            (
+                address,
+                13,
+                13,
+                Key::Delete,
+                Modifiers::ALT,
+                "one.two+work@.test",
+            ),
+            (address, 13, 13, Key::U, Modifiers::CTRL, "example.test"),
+            (address, 13, 13, Key::K, Modifiers::CTRL, "one.two+work@"),
+            ("Ju\u{308}", 3, 3, Key::Backspace, Modifiers::NONE, "Ju"),
+            ("Ju\u{308}", 3, 3, Key::H, Modifiers::CTRL, "Ju"),
+            ("abcdef", 1, 4, Key::H, Modifiers::CTRL, "abcef"),
+            ("abcdef", 3, 3, Key::D, Modifiers::CTRL, "abcdef"),
+            ("abcdef", 3, 3, Key::T, Modifiers::CTRL, "abcdef"),
+            ("abcdef", 1, 4, Key::Backspace, Modifiers::MAC_CMD, "ef"),
+            ("x🔐y", 1, 1, Key::Delete, Modifiers::NONE, "xy"),
+            (
+                address,
+                4,
+                7,
+                Key::Backspace,
+                Modifiers::ALT,
+                "one.+work@example.test",
+            ),
+        ];
+        for (before, from, to, key, modifiers, expected) in cases {
+            let ctx = egui::Context::default();
+            let mut draft = Account::new(before);
+            let mut app = account_test_app(AppConfig::default());
+            let mut frame = |key: Option<(Key, Modifiers)>| {
+                let events = key
+                    .into_iter()
+                    .map(|(key, modifiers)| egui::Event::Key {
+                        key,
+                        modifiers,
+                        physical_key: None,
+                        pressed: true,
+                        repeat: false,
+                    })
+                    .collect();
+                let _ = ctx.run_ui(
+                    egui::RawInput {
+                        events,
+                        ..Default::default()
+                    },
+                    |ui| {
+                        super::account_editor_contents(ui, &mut app, &mut draft, false);
+                    },
+                );
+            };
+            frame(None);
+            frame(Some((Key::Tab, Modifiers::NONE)));
+            let field = ctx.memory(|m| m.focused()).unwrap();
+            let mut state = egui::text_edit::TextEditState::load(&ctx, field).unwrap();
+            state.cursor.set_char_range(Some(CCursorRange::two(
+                CCursor::new(from),
+                CCursor::new(to),
+            )));
+            state.store(&ctx, field);
+            frame(Some((key, modifiers)));
+            assert_eq!(draft.username, expected, "{key:?}, {modifiers:?}");
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn secondary_and_middle_drags_select_editable_email() {
+        let ctx = egui::Context::default();
+        let mut email = "one@example.test".to_owned();
+        let mut frame = |events, index, modifiers| {
+            let mut point = egui::Pos2::ZERO;
+            let mut selected = 0..0;
+            let _ = ctx.run_ui(
+                egui::RawInput {
+                    events,
+                    modifiers,
+                    ..Default::default()
+                },
+                |ui| {
+                    let output = egui::TextEdit::singleline(&mut email).show(ui);
+                    point = output.galley_pos
+                        + output
+                            .galley
+                            .pos_from_cursor(egui::text::CCursor::new(index))
+                            .center()
+                            .to_vec2();
+                    if let Some(range) = output.cursor_range {
+                        selected = range.as_sorted_char_range();
+                    }
+                },
+            );
+            (point, selected)
+        };
+        let none = egui::Modifiers::NONE;
+        let shift = egui::Modifiers::SHIFT;
+        let from = frame(vec![], 2, none).0;
+        let to = frame(vec![], 6, none).0;
+        let before = frame(vec![], 1, none).0;
+        for button in [egui::PointerButton::Secondary, egui::PointerButton::Middle] {
+            let press = |pos, pressed, modifiers| egui::Event::PointerButton {
+                pos,
+                button,
+                pressed,
+                modifiers,
+            };
+            frame(
+                vec![egui::Event::PointerMoved(from), press(from, true, none)],
+                0,
+                none,
+            );
+            frame(vec![], 0, none);
+            assert_eq!(frame(vec![], 0, none).1, 2..2);
+            frame(vec![egui::Event::PointerMoved(to)], 0, none);
+            assert_eq!(frame(vec![press(to, false, none)], 0, none).1, 2..6);
+            frame(
+                vec![
+                    egui::Event::PointerMoved(before),
+                    press(before, true, shift),
+                ],
+                0,
+                shift,
+            );
+            assert_eq!(frame(vec![press(before, false, shift)], 0, shift).1, 1..2);
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn single_line_email_cursor_macos_key_bindings() {
+        use egui::{text::CCursor, text_selection::CCursorRange, Key, Modifiers};
+        let ctx = egui::Context::default();
+        let _ = ctx.run_ui(Default::default(), |ui| {
+            let line = ui.painter().layout_no_wrap(
+                "abcdef".to_owned(),
+                egui::FontId::default(),
+                egui::Color32::BLACK,
+            );
+            for (key, modifiers, anchor, cursor, expected) in [
+                (Key::Home, Modifiers::NONE, 3, 3, 0..0),
+                (Key::End, Modifiers::SHIFT, 3, 3, 3..6),
+                (Key::ArrowUp, Modifiers::NONE, 3, 3, 0..0),
+                (Key::ArrowDown, Modifiers::SHIFT, 3, 3, 3..6),
+                (Key::ArrowRight, Modifiers::CTRL, 1, 4, 4..4),
+                (Key::A, Modifiers::CTRL, 3, 3, 0..0),
+                (Key::E, Modifiers::CTRL, 3, 3, 6..6),
+            ] {
+                let mut selection = CCursorRange::two(CCursor::new(anchor), CCursor::new(cursor));
+                assert!(selection.on_key_press(
+                    egui::os::OperatingSystem::Mac,
+                    &line,
+                    &modifiers,
+                    key
+                ));
+                assert_eq!(selection.as_sorted_char_range(), expected, "{key:?}");
+            }
+        });
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn keyboard_save_retains_focus_when_the_validation_row_is_already_visible() {
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let mut app = account_test_app(AppConfig::default());
+        let mut draft = Account::new("");
+        let feedback = password_editor_id(&draft.id).with("validation");
+        let mut render = |key: Option<egui::Key>| {
+            let input = egui::RawInput {
+                events: key
+                    .into_iter()
+                    .map(|key| egui::Event::Key {
+                        key,
+                        physical_key: None,
+                        pressed: true,
+                        repeat: false,
+                        modifiers: egui::Modifiers::NONE,
+                    })
+                    .collect(),
+                ..Default::default()
+            };
+            ctx.run_ui(input, |ui| {
+                assert!(!super::account_editor_contents(
+                    ui, &mut app, &mut draft, false
+                ));
+            })
+            .platform_output
+            .accesskit_update
+            .unwrap()
+        };
+        render(None);
+        render(None);
+        let save_has_focus = |tree: &egui::accesskit::TreeUpdate| {
+            tree.nodes
+                .iter()
+                .any(|(id, node)| *id == tree.focus && node.label() == Some("Save"))
+        };
+        for has_validation_row in [false, true] {
+            for _ in 0..16 {
+                render(Some(egui::Key::Tab));
+                if save_has_focus(&render(None)) {
+                    break;
+                }
+            }
+            assert!(save_has_focus(&render(None)));
+            render(Some(egui::Key::Enter));
+            assert_eq!(save_has_focus(&render(None)), has_validation_row);
+            assert_eq!(
+                ctx.data(|data| data.get_temp::<String>(feedback))
+                    .as_deref(),
+                Some("Email is required")
+            );
+        }
+    }
+
     fn visible_text_rects(frame: &egui::FullOutput, text: &str) -> Vec<egui::Rect> {
         frame
             .shapes
@@ -4709,6 +5208,79 @@ mod tests {
             modifiers: egui::Modifiers::NONE,
         };
         vec![egui::Event::PointerMoved(pos), button(true), button(false)]
+    }
+
+    #[test]
+    fn ambiguous_and_empty_account_ids_cannot_remove_or_toggle_a_row() {
+        for (id, message) in [
+            ("duplicate", "This account cannot be identified uniquely"),
+            ("", "Missing account ID"),
+        ] {
+            let mut config = config_with_account(true);
+            config.accounts[0].id = id.into();
+            let mut second = Account::new("second@example.test");
+            second.id = id.into();
+            second.enabled = false;
+            config.accounts.push(second);
+
+            let mut app = account_test_app(config.clone());
+            let ctx = egui::Context::default();
+            ctx.enable_accesskit();
+            let mut render = || {
+                ctx.run_ui(Default::default(), |ui| {
+                    super::show(ui, &mut app);
+                })
+            };
+            render();
+            let table = render().platform_output.accesskit_update.unwrap();
+            for row in &config.accounts {
+                let label = format!("Enable account {}", row.username);
+                let (_, switch) = table
+                    .nodes
+                    .iter()
+                    .find(|(_, node)| node.label() == Some(label.as_str()))
+                    .unwrap();
+                assert_eq!(
+                    switch.toggled(),
+                    Some(egui::accesskit::Toggled::from(row.enabled))
+                );
+            }
+            app.confirm_delete_account = Some(id.into());
+            let mut deletion = None;
+            let _ = egui::Context::default().run_ui(Default::default(), |ui| {
+                super::show_delete_confirmation(ui, &mut app, &mut deletion);
+            });
+            assert!(deletion.is_none() && app.confirm_delete_account.is_none());
+            assert_eq!(app.status_message.as_ref().unwrap().0, message);
+            let error = delete_account_transaction(
+                &config,
+                id,
+                |_, _| panic!("unexpected journal preparation"),
+                |_, _| panic!("unexpected journal commit"),
+                |_| panic!("unexpected password removal"),
+                |_| panic!("unexpected settings write"),
+                || panic!("unexpected journal cleanup"),
+            )
+            .unwrap_err();
+            assert_eq!(error, message);
+            for enabled in [true, false] {
+                let result = run_account_toggle_batch(
+                    config.clone(),
+                    vec![AccountToggleIntent {
+                        account_id: id.into(),
+                        sequence: 1,
+                        enabled,
+                    }],
+                    channel().1,
+                    Duration::ZERO,
+                    Duration::ZERO,
+                    |_, _, _| panic!("a toggle requires exactly one matching row"),
+                );
+                assert_eq!(result.status.as_deref(), Some(message));
+                assert!(!result.applied);
+                assert_eq!(result.config, config);
+            }
+        }
     }
 
     #[test]
@@ -4788,6 +5360,486 @@ mod tests {
     }
 
     #[test]
+    fn delete_confirmation_handles_escape_with_and_without_button_focus() {
+        use egui::{Event, Key, Modifiers};
+        let account = Account::new("selected@example.test");
+        let mut app = account_test_app(AppConfig {
+            accounts: vec![account.clone()],
+            ..Default::default()
+        });
+        for focus_button in [false, true] {
+            for (modifiers, dismiss) in [
+                (Modifiers::NONE, true),
+                (Modifiers::SHIFT, true),
+                (Modifiers::ALT, true),
+                (Modifiers::SHIFT | Modifiers::ALT, true),
+                (Modifiers::CTRL, false),
+                (Modifiers::MAC_CMD | Modifiers::COMMAND, false),
+            ] {
+                app.confirm_delete_account = Some(account.id.clone());
+                let ctx = egui::Context::default();
+                let mut draw = |events, modifiers| {
+                    let mut deletion = None;
+                    let _ = ctx.run_ui(
+                        egui::RawInput {
+                            events,
+                            modifiers,
+                            ..Default::default()
+                        },
+                        |ui| {
+                            super::show_delete_confirmation(ui, &mut app, &mut deletion);
+                        },
+                    );
+                    assert!(deletion.is_none());
+                };
+                let key = |key, modifiers| Event::Key {
+                    key,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers,
+                };
+                draw(vec![], Modifiers::NONE);
+                draw(vec![], Modifiers::NONE);
+                if focus_button {
+                    draw(vec![key(Key::Tab, Modifiers::NONE)], Modifiers::NONE);
+                }
+                assert_eq!(ctx.memory(|m| m.focused().is_some()), focus_button);
+                draw(vec![key(Key::Escape, modifiers)], modifiers);
+                assert_eq!(
+                    app.confirm_delete_account.is_none(),
+                    dismiss,
+                    "{modifiers:?}, focus {focus_button}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn delete_confirmation_backdrop_requires_a_short_stationary_click() {
+        let account = Account::new("selected@example.test");
+        let mut app = account_test_app(AppConfig {
+            accounts: vec![account.clone()],
+            ..Default::default()
+        });
+        app.confirm_delete_account = Some(account.id);
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        crate::ui::theme::apply(&ctx);
+        ctx.global_style_mut(|style| style.animation_time = 0.0);
+        let mut draw = |time, events, expect_open| {
+            let mut deletion = None;
+            let frame = ctx.run_ui(
+                egui::RawInput {
+                    time: Some(time),
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(540.0, 268.0),
+                    )),
+                    events,
+                    ..Default::default()
+                },
+                |ui| super::show_delete_confirmation(ui, &mut app, &mut deletion),
+            );
+            assert!(deletion.is_none());
+            assert_eq!(
+                app.confirm_delete_account.is_some(),
+                expect_open,
+                "at {time}s"
+            );
+            frame
+        };
+        let backdrop = egui::pos2(12.0, 12.0);
+        let button = |pressed| egui::Event::PointerButton {
+            pos: backdrop,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        draw(0.0, vec![], true);
+        let frame = draw(0.05, vec![], true);
+        let tree = frame.platform_output.accesskit_update.unwrap();
+        for name in ["Close dialog", "Cancel", "Delete"] {
+            let (_, node) = tree
+                .nodes
+                .iter()
+                .find(|(_, node)| node.label() == Some(name))
+                .unwrap();
+            let rect = node.bounds().unwrap();
+            let outside = egui::pos2((rect.x0 + rect.x1) as f32 / 2.0, rect.y0 as f32 - 1.0);
+            draw(0.09, click(outside), true);
+        }
+        let moved = egui::Event::PointerMoved;
+        draw(0.1, vec![moved(backdrop), button(true)], true);
+        draw(1.0, vec![button(false)], true);
+        draw(1.1, vec![button(true)], true);
+        draw(1.2, vec![moved(backdrop + egui::vec2(8.0, 0.0))], true);
+        draw(1.3, vec![moved(backdrop), button(false)], true);
+        draw(1.5, click(backdrop), false);
+    }
+
+    #[test]
+    fn dragging_across_two_email_rows_copies_both() {
+        let ctx = egui::Context::default();
+        crate::ui::theme::apply(&ctx);
+        let first = "first@example.test";
+        let second = "second@example.test";
+        let flag = "a🇵🇱b@example.test";
+        let height = std::cell::Cell::new(280.0);
+        let mut app = account_test_app(AppConfig {
+            accounts: vec![
+                Account::new(first),
+                Account::new(second),
+                Account::new(flag),
+            ],
+            ..Default::default()
+        });
+        let mut draw = |time, events: Vec<egui::Event>| {
+            let modifiers = events
+                .iter()
+                .rev()
+                .find_map(|event| match event {
+                    egui::Event::Key { modifiers, .. }
+                    | egui::Event::PointerButton { modifiers, .. } => Some(*modifiers),
+                    _ => None,
+                })
+                .unwrap_or_default();
+            ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(540.0, height.get()),
+                    )),
+                    time: Some(time),
+                    modifiers,
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    super::show(ui, &mut app);
+                },
+            )
+        };
+        let layout = draw(0.0, vec![]);
+        let top = visible_text_rects(&layout, first)[0];
+        let bottom = visible_text_rects(&layout, second)[0];
+        let from = egui::pos2(top.min.x + 0.5, top.center().y);
+        let to = egui::pos2(bottom.max.x - 0.5, bottom.center().y);
+        let button = |pos, pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let _ = draw(
+            0.1,
+            vec![egui::Event::PointerMoved(from), button(from, true)],
+        );
+        let _ = draw(0.2, vec![egui::Event::PointerMoved(top.right_center())]);
+        let _ = draw(0.3, vec![egui::Event::PointerMoved(to)]);
+        let _ = draw(0.4, vec![button(to, false)]);
+        let copied = draw(0.5, vec![egui::Event::Copy]).platform_output.commands;
+        assert!(copied.iter().any(|cmd| matches!(cmd, egui::OutputCommand::CopyText(text) if text.contains(first) && text.contains(second))), "{copied:?}");
+        let escape = || egui::Event::Key {
+            key: egui::Key::Escape,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let _ = draw(0.6, vec![escape()]);
+        let copied = draw(0.7, vec![egui::Event::Copy]).platform_output.commands;
+        assert!(!copied
+            .iter()
+            .any(|cmd| matches!(cmd, egui::OutputCommand::CopyText(_))));
+        let _ = draw(
+            1.5,
+            vec![egui::Event::PointerMoved(from), button(from, true)],
+        );
+        let _ = draw(1.6, vec![button(from, false)]);
+        for (time, event) in [(1.7, egui::Event::Copy), (1.8, egui::Event::Cut)] {
+            let commands = draw(time, vec![event]).platform_output.commands;
+            assert!(commands
+                .iter()
+                .any(|cmd| matches!(cmd, egui::OutputCommand::CopyText(text) if text == first)));
+        }
+        let at = |name: &str, index| {
+            let label = layout
+                .shapes
+                .iter()
+                .find_map(|shape| match &shape.shape {
+                    egui::Shape::Text(label) if label.galley.text() == name => Some(label),
+                    _ => None,
+                })
+                .unwrap();
+            label.pos
+                + label
+                    .galley
+                    .pos_from_cursor(egui::text::CCursor::new(index))
+                    .center()
+                    .to_vec2()
+        };
+        let domain = at(first, 9);
+        let _ = draw(3.0, vec![egui::Event::PointerMoved(domain)]);
+        for (time, expected) in [(3.05, first), (3.15, "example"), (3.25, first)] {
+            let _ = draw(time, vec![button(domain, true)]);
+            let _ = draw(time + 0.02, vec![button(domain, false)]);
+            let commands = draw(time + 0.04, vec![egui::Event::Copy])
+                .platform_output
+                .commands;
+            assert!(
+                commands.iter().any(
+                    |cmd| matches!(cmd, egui::OutputCommand::CopyText(text) if text == expected)
+                ),
+                "{commands:?}"
+            );
+        }
+        let mut time = 5.0;
+        let mut frame = |events| {
+            time += 0.5;
+            draw(time, events)
+        };
+        let copied_text = |output: egui::FullOutput| {
+            output
+                .platform_output
+                .commands
+                .into_iter()
+                .find_map(|cmd| match cmd {
+                    egui::OutputCommand::CopyText(text) => Some(text),
+                    _ => None,
+                })
+        };
+        // The viewport can lose one end of a selection when the table scrolls
+        // or its window shrinks. Bringing the rows back does not reselect them.
+        for start in [from, to] {
+            frame(vec![egui::Event::PointerMoved(start), button(start, true)]);
+            frame(vec![egui::Event::PointerMoved(to), button(to, false)]);
+            assert!(copied_text(frame(vec![egui::Event::Copy])).is_some());
+            height.set(bottom.top() - 4.0);
+            frame(vec![]);
+            frame(vec![]);
+            height.set(280.0);
+            frame(vec![]);
+            assert_eq!(copied_text(frame(vec![egui::Event::Copy])), None);
+        }
+        for kind in [egui::PointerButton::Secondary, egui::PointerButton::Middle] {
+            let press = |pos, pressed| egui::Event::PointerButton {
+                pos,
+                button: kind,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            };
+            let start = at(first, 2);
+            let end = at(second, 6);
+            frame(vec![egui::Event::PointerMoved(start), press(start, true)]);
+            frame(vec![egui::Event::PointerMoved(end)]);
+            frame(vec![press(end, false)]);
+            assert_eq!(
+                copied_text(frame(vec![egui::Event::Copy])).as_deref(),
+                Some("rst@example.test\n\nsecond")
+            );
+            frame(vec![escape()]);
+        }
+        let outside = egui::pos2(539.0, 279.0);
+        for kind in [
+            egui::PointerButton::Primary,
+            egui::PointerButton::Secondary,
+            egui::PointerButton::Middle,
+        ] {
+            frame(vec![egui::Event::PointerMoved(from), button(from, true)]);
+            frame(vec![egui::Event::PointerMoved(to)]);
+            frame(vec![button(to, false)]);
+            assert!(copied_text(frame(vec![egui::Event::Copy])).is_some());
+            let press = |pressed| egui::Event::PointerButton {
+                pos: outside,
+                button: kind,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            };
+            frame(vec![egui::Event::PointerMoved(outside), press(true)]);
+            assert!(copied_text(frame(vec![egui::Event::Copy])).is_none());
+            frame(vec![press(false)]);
+        }
+        for (start, end, expected) in [
+            (at(flag, 1), at(flag, 2), "🇵"),
+            (at(flag, 2), at(flag, 1), "🇵"),
+            (at(second, 15), at(flag, 2), "test\n\na🇵"),
+            (at(flag, 2), at(second, 15), "test\n\na🇵"),
+        ] {
+            frame(vec![escape()]);
+            frame(vec![egui::Event::PointerMoved(start)]);
+            frame(vec![button(start, true)]);
+            frame(vec![egui::Event::PointerMoved(end)]);
+            frame(vec![button(end, false)]);
+            let copied = frame(vec![egui::Event::Copy]).platform_output.commands;
+            assert!(
+                copied.iter().any(
+                    |cmd| matches!(cmd, egui::OutputCommand::CopyText(text) if text == expected)
+                ),
+                "{copied:?}"
+            );
+        }
+        let select_word = egui::Modifiers::ALT | egui::Modifiers::SHIFT;
+        for (key, expected) in [
+            (egui::Key::ArrowRight, "mple"),
+            (egui::Key::ArrowLeft, "exa"),
+        ] {
+            frame(vec![escape()]);
+            frame(vec![egui::Event::PointerMoved(domain)]);
+            frame(vec![button(domain, true)]);
+            frame(vec![button(domain, false)]);
+            frame(vec![egui::Event::Key {
+                key,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: select_word,
+            }]);
+            let copied = frame(vec![egui::Event::Copy]).platform_output.commands;
+            assert!(
+                copied.iter().any(
+                    |cmd| matches!(cmd, egui::OutputCommand::CopyText(text) if text == expected)
+                ),
+                "{copied:?}"
+            );
+        }
+        // Start with a caret or a selection inside just one row. A later
+        // Shift-click in a different label keeps the original press as anchor.
+        for (start, end, destination, expected) in [
+            (
+                at(first, 2),
+                at(first, 2),
+                at(second, 6),
+                "rst@example.test\n\nsecond",
+            ),
+            (
+                at(first, 5),
+                at(first, 2),
+                at(second, 6),
+                "@example.test\n\nsecond",
+            ),
+            (
+                at(second, 6),
+                at(second, 10),
+                at(first, 2),
+                "rst@example.test\n\nsecond",
+            ),
+        ] {
+            frame(vec![escape()]);
+            frame(vec![egui::Event::PointerMoved(start)]);
+            frame(vec![button(start, true)]);
+            if start != end {
+                frame(vec![egui::Event::PointerMoved(end)]);
+            }
+            frame(vec![button(end, false)]);
+            frame(vec![egui::Event::PointerMoved(destination)]);
+            for pressed in [true, false] {
+                frame(vec![
+                    egui::Event::PointerMoved(destination),
+                    egui::Event::PointerButton {
+                        pos: destination,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: egui::Modifiers::SHIFT,
+                    },
+                ]);
+            }
+            let commands = frame(vec![egui::Event::Copy]).platform_output.commands;
+            assert!(
+                commands.iter().any(
+                    |cmd| matches!(cmd, egui::OutputCommand::CopyText(text) if text == expected)
+                ),
+                "{commands:?}"
+            );
+        }
+        let mut copy_after_drag = |reverse, interactions: Vec<Vec<egui::Event>>| {
+            frame(vec![escape()]);
+            let (a, b) = if reverse {
+                (at(second, 6), at(first, 2))
+            } else {
+                (at(first, 2), at(second, 6))
+            };
+            frame(vec![egui::Event::PointerMoved(a), button(a, true)]);
+            frame(vec![egui::Event::PointerMoved(b)]);
+            frame(vec![button(b, false)]);
+            for events in interactions {
+                frame(events);
+            }
+            frame(vec![egui::Event::Copy])
+                .platform_output
+                .commands
+                .into_iter()
+                .find_map(|cmd| match cmd {
+                    egui::OutputCommand::CopyText(text) => Some(text),
+                    _ => None,
+                })
+        };
+        let both = "rst@example.test\n\nsecond@example.test";
+        let reverse_edge = "first@example.test\n\nsecond";
+        for reverse in [false, true] {
+            use egui::{Key::*, Modifiers};
+            for (key, modifiers, forward, backward) in [
+                (
+                    ArrowRight,
+                    Modifiers::SHIFT,
+                    "rst@example.test\n\nsecond@",
+                    "st@example.test\n\nsecond",
+                ),
+                (
+                    ArrowLeft,
+                    Modifiers::SHIFT,
+                    "rst@example.test\n\nsecon",
+                    "irst@example.test\n\nsecond",
+                ),
+                (ArrowLeft, Modifiers::NONE, both, first),
+                (
+                    ArrowRight,
+                    select_word,
+                    "rst@example.test\n\nsecond@example",
+                    "@example.test\n\nsecond",
+                ),
+                (ArrowLeft, select_word, both, reverse_edge),
+                (ArrowRight, Modifiers::NONE, second, reverse_edge),
+                (A, Modifiers::COMMAND, both, first),
+                (End, Modifiers::SHIFT, both, reverse_edge),
+                (Home, Modifiers::SHIFT, both, reverse_edge),
+            ] {
+                let event = egui::Event::Key {
+                    key,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers,
+                };
+                assert_eq!(
+                    copy_after_drag(reverse, vec![vec![event]]).as_deref(),
+                    Some(if reverse { backward } else { forward }),
+                    "{key:?}"
+                );
+            }
+            for (destination, forward, backward) in [
+                (at(first, 4), "rs", "t@example.test\n\nsecond"),
+                (at(second, 4), "rst@example.test\n\nseco", "nd"),
+            ] {
+                let shifted = |pressed| egui::Event::PointerButton {
+                    pos: destination,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: egui::Modifiers::SHIFT,
+                };
+                let events = vec![
+                    vec![egui::Event::PointerMoved(destination), shifted(true)],
+                    vec![shifted(false)],
+                ];
+                assert_eq!(
+                    copy_after_drag(reverse, events).as_deref(),
+                    Some(if reverse { backward } else { forward })
+                );
+            }
+        }
+    }
+
+    #[test]
     fn copy_email_copies_the_selected_row_and_briefly_shows_confirmation() {
         let ctx = egui::Context::default();
         ctx.enable_accesskit();
@@ -4859,6 +5911,90 @@ mod tests {
             [selected]
         );
         assert_eq!(button_centers(&render(4.6, vec![]), "Copy email"), idle);
+
+        // The click target extends past the painted tile. The eight-point gap
+        // between Copy and Edit is split at its midpoint in favor of Edit.
+        let center = idle[0];
+        let half_tile = super::ACCOUNT_TILE_SIZE / 2.0;
+        for (time, dx, dy, copied) in [
+            (6.0, 0.0, -(half_tile + 5.0), true),
+            (7.0, 0.0, -(half_tile + 6.0), false),
+            (8.0, half_tile + 3.0, 0.0, true),
+            (9.0, half_tile + 4.0, -(half_tile + 4.0), false),
+            (10.0, half_tile + 4.0, 0.0, false),
+        ] {
+            let commands = render(time, click(center + egui::vec2(dx, dy)));
+            assert_eq!(
+                clipboard(commands).as_deref(),
+                copied.then_some("first@example.test")
+            );
+        }
+        assert_eq!(
+            app.editing_account
+                .as_ref()
+                .map(|account| account.username.as_str()),
+            Some("first@example.test")
+        );
+    }
+
+    #[test]
+    fn a_delayed_copy_action_uses_the_current_row_for_its_account_id() {
+        use egui::accesskit::{Action, ActionRequest, TreeId};
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let record = Account::new("before@example.test");
+        let mut app = account_test_app(AppConfig {
+            accounts: vec![record],
+            ..Default::default()
+        });
+        let render = |app: &mut AutoLoginApp, events| {
+            ctx.run_ui(
+                egui::RawInput {
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    super::show(ui, app);
+                },
+            )
+        };
+        let tree = render(&mut app, vec![])
+            .platform_output
+            .accesskit_update
+            .unwrap();
+        let copy_id = tree
+            .nodes
+            .iter()
+            .find(|(_, node)| node.label() == Some("Copy email"))
+            .unwrap()
+            .0;
+        let press = || {
+            egui::Event::AccessKitActionRequest(ActionRequest {
+                action: Action::Click,
+                target_tree: TreeId::ROOT,
+                target_node: copy_id,
+                data: None,
+            })
+        };
+        let copied = |frame: egui::FullOutput| {
+            frame
+                .platform_output
+                .commands
+                .into_iter()
+                .find_map(|cmd| match cmd {
+                    egui::OutputCommand::CopyText(email) => Some(email),
+                    _ => None,
+                })
+        };
+        app.config.accounts[0].username = "current@example.test".into();
+        render(&mut app, vec![]);
+        assert_eq!(
+            copied(render(&mut app, vec![press()])).as_deref(),
+            Some("current@example.test")
+        );
+        app.config.accounts[0] = Account::new("replacement@example.test");
+        render(&mut app, vec![]);
+        assert_eq!(copied(render(&mut app, vec![press()])), None);
     }
 
     #[test]
@@ -5274,7 +6410,8 @@ mod tests {
         )
         .is_empty());
         assert_eq!(requests.get(), 2);
-        let host_hint = "Reconnect uses the Remote PC address to identify this desktop across accounts.";
+        let host_hint =
+            "Reconnect uses the Remote PC address to identify this desktop across accounts.";
         assert!(visible_text_rects(&granted, host_hint).is_empty());
         assert!(visible_text_rects(&render(&mut account, vec![]), host_hint).is_empty());
         account.remote_pc = "myvm.example.test".into();
@@ -5305,11 +6442,22 @@ mod tests {
     #[test]
     fn device_picker_selects_and_clears_a_profile_scoped_device_in_the_draft() {
         for (reconnect, selected_name, selected_id, expected_host) in [
-            (true, "Selected desktop", "bookmark:fixture", "rdp.example.test"),
+            (
+                true,
+                "Selected desktop",
+                "bookmark:fixture",
+                "rdp.example.test",
+            ),
             (true, "Closed desktop", "workspace:closed", ""),
-            (false, "Selected desktop", "bookmark:fixture", "rdp.example.test"),
+            (
+                false,
+                "Selected desktop",
+                "bookmark:fixture",
+                "rdp.example.test",
+            ),
         ] {
             let ctx = egui::Context::default();
+            ctx.enable_accesskit();
             crate::ui::theme::apply(&ctx);
             ctx.all_styles_mut(|style| style.animation_time = 0.0);
             let app = account_test_app(config_with_account(true));
@@ -5426,6 +6574,20 @@ mod tests {
             render(vec![], &mut draft);
             let menu = render(vec![], &mut draft);
             let clear = visible_text_rects(&menu, "Clear selection")[0].center();
+            // The popup itself accepts clicks in its padding, so the ordinary
+            // five-point tolerance does not extend a menu action's target.
+            let tree = menu.platform_output.accesskit_update.unwrap();
+            let (_, button) = tree
+                .nodes
+                .iter()
+                .find(|(_, node)| node.label() == Some("Clear selection"))
+                .unwrap();
+            let bounds = button.bounds().unwrap();
+            render(
+                click(egui::pos2(clear.x, bounds.y0 as f32 - 1.0)),
+                &mut draft,
+            );
+            assert_eq!(draft.vm_device_id, selected_id);
             render(click(clear), &mut draft);
             assert_eq!(permission_calls.get(), 2 * usize::from(reconnect));
             assert!(draft.vm_target.is_empty());
@@ -5453,7 +6615,17 @@ mod tests {
         task.0
             .set(Err("The device is unavailable.".into()))
             .unwrap();
-        assert!(!super::poll_device_launch(&ctx, &mut app));
+        app.set_status("Settings is visible");
+        let _ = ctx.run_ui(Default::default(), |ui| {
+            crate::ui::settings::show(ui, &mut app);
+        });
+        assert_eq!(
+            app.status_message.as_ref().unwrap().0,
+            "Settings is visible"
+        );
+        let _ = ctx.run_ui(Default::default(), |ui| {
+            super::show(ui, &mut app);
+        });
         assert_eq!(
             app.status_message.as_ref().unwrap().0,
             "The device is unavailable."
@@ -5504,13 +6676,16 @@ mod tests {
                 ((bounds.y0 + bounds.y1) / 2.0) as f32,
             );
             assert!(visible_text_rects(&frame, "Accounts").is_empty());
-            if populated {
+            let press = if populated {
                 let header = visible_text_rects(&frame, "ACTIONS")[0];
                 assert!(header.y_range().contains(center.y) && header.right() < bounds.x0 as f32);
+                assert_eq!((bounds.width(), bounds.height()), (31.0, 24.0));
+                egui::pos2(bounds.x0 as f32 + 1.0, center.y)
             } else {
                 assert!(visible_text_rects(&frame, "No accounts yet")[0].bottom() < center.y);
-            }
-            render(click(center));
+                center
+            };
+            render(click(press));
             assert!(app.editing_account.as_ref().unwrap().username.is_empty());
         }
     }
@@ -6179,7 +7354,7 @@ mod tests {
             intent_receiver,
             Duration::ZERO,
             Duration::ZERO,
-            |_, _| {
+            |_, _, _| {
                 transaction_count.set(transaction_count.get() + 1);
                 panic!("a coalesced no-op must not touch durable storage")
             },
@@ -6209,8 +7384,8 @@ mod tests {
         app.queued_account_transactions
             .push_back(AccountTransactionIntent::Save {
                 sequence: 2,
+                original: Some(Box::new(account.clone())),
                 account,
-                was_existing: true,
                 password: None,
             });
         record_queued_account_toggle_intent(
@@ -6250,7 +7425,7 @@ mod tests {
             .push_back(AccountTransactionIntent::Save {
                 sequence: 1,
                 account: account.clone(),
-                was_existing: true,
+                original: Some(Box::new(account.clone())),
                 password: Some(zeroize::Zeroizing::new("queued password".to_string())),
             });
         app.pending_settings_save =
@@ -6409,10 +7584,10 @@ mod tests {
             intent_receiver,
             Duration::from_millis(20),
             Duration::from_millis(60),
-            |current, intent| {
+            |current, index, intent| {
                 transaction_started_in_worker.store(true, Ordering::SeqCst);
                 let mut next = current.clone();
-                next.accounts[0].enabled = intent.enabled;
+                next.accounts[index].enabled = intent.enabled;
                 Ok(ToggleAccountOutcome {
                     config: next,
                     config_durability_warning: false,
@@ -6454,15 +7629,10 @@ mod tests {
             intent_receiver,
             Duration::ZERO,
             Duration::ZERO,
-            |current, intent| {
+            |current, index, intent| {
                 applied_ids.borrow_mut().push(intent.account_id.clone());
                 let mut next = current.clone();
-                let account = next
-                    .accounts
-                    .iter_mut()
-                    .find(|account| account.id == intent.account_id)
-                    .unwrap();
-                account.enabled = intent.enabled;
+                next.accounts[index].enabled = intent.enabled;
                 Ok(ToggleAccountOutcome {
                     config: next,
                     config_durability_warning: false,
@@ -6978,7 +8148,7 @@ mod tests {
 
         let error = delete_account_transaction(
             &config,
-            0,
+            &config.accounts[0].id,
             |account, use_keyring| {
                 events.borrow_mut().push("journal");
                 assert_eq!(account.id, "account-1");
@@ -7013,7 +8183,7 @@ mod tests {
 
         let error = delete_account_transaction(
             &config,
-            0,
+            &config.accounts[0].id,
             |_, _| {
                 events.borrow_mut().push("journal");
                 Ok(())
@@ -7052,7 +8222,7 @@ mod tests {
 
         let error = delete_account_transaction(
             &config,
-            0,
+            &config.accounts[0].id,
             |_, _| {
                 events.borrow_mut().push("journal");
                 Ok(())
@@ -7085,7 +8255,7 @@ mod tests {
 
         let error = delete_account_transaction(
             &config,
-            0,
+            &config.accounts[0].id,
             |_, _| {
                 events.borrow_mut().push("journal");
                 Ok(())
@@ -7111,7 +8281,7 @@ mod tests {
 
         let outcome = delete_account_transaction(
             &config,
-            0,
+            &config.accounts[0].id,
             |_, _| {
                 events.borrow_mut().push("journal");
                 Ok(())
@@ -7149,7 +8319,7 @@ mod tests {
 
         let outcome = delete_account_transaction(
             &config,
-            0,
+            &config.accounts[0].id,
             |_, _| {
                 events.borrow_mut().push("journal");
                 Ok(())
@@ -7196,7 +8366,7 @@ mod tests {
 
         let outcome = delete_account_transaction(
             &config,
-            0,
+            &config.accounts[0].id,
             |_, _| {
                 events.borrow_mut().push("journal");
                 Ok(())
@@ -7234,7 +8404,7 @@ mod tests {
 
         let outcome = delete_account_transaction(
             &config,
-            0,
+            &config.accounts[0].id,
             |_, _| {
                 events.borrow_mut().push("journal");
                 Ok(())
@@ -7540,6 +8710,76 @@ mod tests {
     }
 
     #[test]
+    fn stale_edits_are_rejected_before_taking_the_password_and_after_queueing() {
+        let ctx = egui::Context::default();
+        let mut config = config_with_account(true);
+        config.accounts.push(Account::new("other@example.test"));
+        let saved = config.accounts[0].clone();
+        let mut draft = saved.clone();
+        draft.username = "draft@example.test".into();
+        let mut app = account_test_app(config.clone());
+        app.pending_account_transaction = Some(super::PendingAccountTransaction::inert_for_test(
+            config.clone(),
+        ));
+        super::open_account_editor(&ctx, &mut app, saved.clone());
+        app.temp_password.push_str("fixture");
+        app.config.accounts[0].username = "already-saved@example.test".into();
+        let stale = "This account changed. Reopen the editor.";
+        assert_eq!(
+            super::save_edited_account(&mut app, &ctx, &draft).unwrap_err(),
+            stale
+        );
+        assert_eq!(app.temp_password.as_str(), "fixture");
+        assert!(app.queued_account_transactions.is_empty());
+
+        app.config.accounts.remove(0);
+        assert_eq!(
+            super::save_edited_account(&mut app, &ctx, &draft).unwrap_err(),
+            "Account no longer exists"
+        );
+        assert!(app.queued_account_transactions.is_empty());
+
+        // Independent preferences, another account, and this row's enabled
+        // switch can change while the editor is open.
+        app.config = config;
+        app.config.settings.auto_start = !app.config.settings.auto_start;
+        app.config.accounts[1].username = "other-changed@example.test".into();
+        app.config.accounts[0].enabled = !saved.enabled;
+        super::save_edited_account(&mut app, &ctx, &draft).unwrap();
+        let queued = app.queued_account_transactions.pop_front().unwrap();
+        assert!(app.temp_password.is_empty());
+        app.config.accounts[0].username = "earlier-queued-save@example.test".into();
+        let authoritative = app.config.clone();
+        let result = super::execute_account_transaction(authoritative.clone(), queued);
+        assert!(!result.applied && !result.recovery_pending);
+        assert_eq!(result.config, authoritative);
+        assert_eq!(result.status.as_deref(), Some(stale));
+    }
+
+    #[test]
+    fn editor_snapshot_belongs_to_the_clicked_row_if_duplicate_ids_are_repaired() {
+        let mut config = config_with_account(true);
+        let first = config.accounts[0].clone();
+        let mut second = first.clone();
+        second.username = "second@example.test".into();
+        config.accounts.push(second.clone());
+        let mut app = account_test_app(config);
+        super::open_account_editor(&egui::Context::default(), &mut app, second.clone());
+        let original = app.account_editor_original.as_deref();
+        let validate =
+            |current: &[Account]| super::validate_save_snapshot(&second.id, original, current);
+        assert_eq!(
+            validate(&app.config.accounts),
+            Err("This account cannot be identified uniquely")
+        );
+        assert_eq!(
+            validate(std::slice::from_ref(&first)),
+            Err("This account changed. Reopen the editor.")
+        );
+        assert_eq!(validate(std::slice::from_ref(&second)), Ok(()));
+    }
+
+    #[test]
     fn stale_editor_snapshot_cannot_overwrite_a_completed_enabled_toggle() {
         let mut authoritative = Account::new("old@example.com");
         authoritative.id = "account-1".to_string();
@@ -7589,7 +8829,7 @@ mod tests {
         draft.desktop_shortcut = owner.desktop_shortcut;
         let ctx = egui::Context::default();
         let mut app = account_test_app(config.clone());
-        let message = super::save_edited_account(&mut app, &ctx, &draft, false).unwrap_err();
+        let message = super::save_edited_account(&mut app, &ctx, &draft).unwrap_err();
         assert!(message.contains("first@example.test"));
         assert!(app.queued_account_transactions.is_empty());
         let result = super::execute_account_transaction(
@@ -7597,7 +8837,7 @@ mod tests {
             AccountTransactionIntent::Save {
                 sequence: 1,
                 account: draft,
-                was_existing: false,
+                original: None,
                 password: None,
             },
         );
@@ -7621,17 +8861,19 @@ mod tests {
         let mut app = account_test_app(config.clone());
         app.pending_account_transaction =
             Some(super::PendingAccountTransaction::inert_for_test(config));
-        super::save_edited_account(&mut app, &ctx, &draft, true).unwrap();
+        let saved = app.config.accounts[0].clone();
+        super::open_account_editor(&ctx, &mut app, saved);
+        super::save_edited_account(&mut app, &ctx, &draft).unwrap();
         let Some(AccountTransactionIntent::Save {
             account,
-            was_existing,
+            original,
             password,
             ..
         }) = app.queued_account_transactions.pop_front()
         else {
             panic!("the edited sign-in should be queued for saving");
         };
-        assert!(was_existing);
+        assert!(original.is_some());
         assert!(password.is_none());
         assert_eq!(account, draft);
 
@@ -8229,7 +9471,10 @@ mod tests {
             let reconnect_info = info_for("About Reconnect when locked");
             let mouse_info = info_for("About Move mouse in VM");
             let iphone_info = info_for("About Use iPhone");
-            assert_eq!(vm_info.size(), egui::vec2(24.0, ACCOUNT_EDITOR_CONTROL_HEIGHT));
+            assert_eq!(
+                vm_info.size(),
+                egui::vec2(24.0, ACCOUNT_EDITOR_CONTROL_HEIGHT)
+            );
             for (caption, info) in [
                 ("VM device", vm_info),
                 ("Reconnect when locked", reconnect_info),
@@ -8278,7 +9523,8 @@ mod tests {
                 reconnect.bottom()
             } else {
                 let warning =
-                    visible_text_rects(&frame, "Automatic reconnect requires macOS 14 or later.")[0];
+                    visible_text_rects(&frame, "Automatic reconnect requires macOS 14 or later.")
+                        [0];
                 assert!(reconnect.bottom() < warning.top());
                 warning.bottom()
             };
@@ -8308,6 +9554,17 @@ mod tests {
                 let (opened, _, _) = render(&mut app, vec![]);
                 assert_eq!(visible_text_rects(&opened, vm_help).len(), 1);
                 assert_eq!(visible_text_rects(&opened, guidance).len(), 1);
+                let mut outside_click = click(heading);
+                let release = outside_click.pop().unwrap();
+                let (pressed, _, _) = render(&mut app, outside_click);
+                assert_eq!(visible_text_rects(&pressed, vm_help).len(), 1);
+                render(
+                    &mut app,
+                    vec![egui::Event::PointerMoved(heading + egui::vec2(12.0, 0.0))],
+                );
+                render(&mut app, vec![egui::Event::PointerMoved(heading), release]);
+                let (after_drag, _, _) = render(&mut app, vec![]);
+                assert_eq!(visible_text_rects(&after_drag, vm_help).len(), 1);
                 assert!(!egui::Popup::is_id_open(&ctx, picker_id.with("menu")));
                 assert_eq!(ctx.data(|d| d.count::<super::RemotePcLookup>()), 1);
                 assert!(!render(&mut app, dismiss).1);
@@ -8317,10 +9574,15 @@ mod tests {
             }
 
             assert!(visible_text_rects(&frame, super::VM_MOUSE_HELP).is_empty());
-            assert!(!render(&mut app, click(mouse_info.center())).1);
+            let edge = mouse_info.right_center();
+            assert!(!render(&mut app, click(edge + egui::vec2(6.0, 0.0))).1);
+            let (outside, _, _) = render(&mut app, vec![]);
+            assert!(visible_text_rects(&outside, super::VM_MOUSE_HELP).is_empty());
+            assert!(!render(&mut app, click(edge + egui::vec2(5.0, 0.0))).1);
             let (opened, _, _) = render(&mut app, vec![]);
             assert_eq!(visible_text_rects(&opened, super::VM_MOUSE_HELP).len(), 1);
-            assert!(!render(&mut app, escape()).1);
+            // The same click on the anchor toggles the open popup closed.
+            assert!(!render(&mut app, click(edge + egui::vec2(5.0, 0.0))).1);
             let (closed, _, _) = render(&mut app, vec![]);
             assert!(visible_text_rects(&closed, super::VM_MOUSE_HELP).is_empty());
 
@@ -8410,6 +9672,7 @@ mod tests {
             })
             .unwrap();
         assert!((save_button.right() - panel_right).abs() < 0.6);
+        assert_eq!(save_button.size(), egui::vec2(82.0, 30.0));
         assert!((size.y - save_button.bottom() - margin.bottom).abs() <= 1.0);
         assert!(visible_text_rects(&frame, "Cancel")[0].right() < save.left());
         let (_, close, _) = render(&mut app, click(save.center()));
@@ -8433,7 +9696,23 @@ mod tests {
             assert!(!render(&mut app, escape()).1);
             render(&mut app, vec![]);
         }
-        assert!(render(&mut app, escape()).1);
+        for (modifiers, closes) in [
+            (egui::Modifiers::NONE, true),
+            (egui::Modifiers::SHIFT, true),
+            (egui::Modifiers::ALT, true),
+            (egui::Modifiers::SHIFT | egui::Modifiers::ALT, true),
+            (egui::Modifiers::MAC_CMD | egui::Modifiers::COMMAND, false),
+            (egui::Modifiers::CTRL, false),
+        ] {
+            let mut events = escape();
+            if let egui::Event::Key {
+                modifiers: input, ..
+            } = &mut events[0]
+            {
+                *input = modifiers;
+            }
+            assert_eq!(render(&mut app, events).1, closes, "{modifiers:?}");
+        }
         assert_eq!(draft.remote_pc, "https://invalid.example");
         assert_eq!(app.temp_password.as_str(), "fixture");
         assert_eq!(app.status_message, original_status);
@@ -8498,6 +9777,9 @@ mod tests {
                     })
                     .expect("accessible shortcut button");
                 assert!(!node.is_disabled());
+                assert!(tree.nodes.iter().any(|(id, caption)| {
+                    node.labelled_by().contains(id) && caption.value() == Some("Open desktop")
+                }));
                 let connection = visible_text_rects(frame, "CONNECTION")[0];
                 assert!(frame.shapes.iter().any(|item| matches!(
                     &item.shape, egui::Shape::LineSegment { points: [a, b], .. }
@@ -8528,7 +9810,13 @@ mod tests {
             render(&mut draft, vec![]);
             let frame = render(&mut draft, vec![]);
             assert!(visible_text_rects(&frame, "Move mouse in VM").is_empty());
-            assert!(frame.platform_output.accesskit_update.as_ref().unwrap().nodes.iter()
+            assert!(frame
+                .platform_output
+                .accesskit_update
+                .as_ref()
+                .unwrap()
+                .nodes
+                .iter()
                 .all(|(_, node)| node.label() != Some("Move mouse in VM")
                     && node.label() != Some("About Move mouse in VM")));
             assert!(!draft.move_mouse_in_vm, "a VM must be selected first");
@@ -8554,6 +9842,16 @@ mod tests {
             assert!(visible_text_rects(&linked, "Read from open VM…").is_empty());
             assert_eq!(ctx.data(|d| d.count::<super::RemotePcLookup>()), 1);
             let mouse_switch = assert_mouse_switch(&linked, false);
+            let switch_id = linked
+                .platform_output
+                .accesskit_update
+                .as_ref()
+                .unwrap()
+                .nodes
+                .iter()
+                .find(|(_, node)| node.label() == Some("Move mouse in VM"))
+                .unwrap()
+                .0;
             let mouse_label = visible_text_rects(&linked, "Move mouse in VM")[0];
             render(&mut draft, click(mouse_label.center()));
             assert!(
@@ -8574,12 +9872,25 @@ mod tests {
             let unlinked = render(&mut draft, vec![]);
             assert_recorder(&unlinked, &chord_label);
             assert!(visible_text_rects(&unlinked, "Move mouse in VM").is_empty());
+            render(
+                &mut draft,
+                vec![egui::Event::AccessKitActionRequest(
+                    egui::accesskit::ActionRequest {
+                        action: egui::accesskit::Action::Click,
+                        target_tree: egui::accesskit::TreeId::ROOT,
+                        target_node: switch_id,
+                        data: None,
+                    },
+                )],
+            );
             assert_eq!(draft.desktop_shortcut, Some(shortcut));
             assert!(draft.vm_target.is_empty());
             assert!(draft.move_mouse_in_vm);
             assert!(!draft.vm_mouse_movement_enabled());
             if is_existing {
-                super::save_edited_account(&mut app, &ctx, &draft, true).unwrap();
+                let saved = app.config.accounts[0].clone();
+                super::open_account_editor(&ctx, &mut app, saved);
+                super::save_edited_account(&mut app, &ctx, &draft).unwrap();
                 let Some(AccountTransactionIntent::Save { account, .. }) =
                     app.queued_account_transactions.front()
                 else {
@@ -8645,6 +9956,50 @@ mod tests {
         assert_eq!(cursor_before, cursor_after);
         assert_eq!(response_rect, visibility);
         assert!(outer.contains_rect(response_rect));
+    }
+
+    #[test]
+    fn revealed_password_is_masked_when_the_editor_window_loses_focus() {
+        let ctx = egui::Context::default();
+        crate::ui::theme::apply(&ctx);
+        let mut app = account_test_app(AppConfig::default());
+        let mut draft = Account::new("user@example.test");
+        app.temp_password.push_str("fixture");
+        let mut render = |app: &mut AutoLoginApp, focused, events| {
+            ctx.run_ui(
+                egui::RawInput {
+                    focused,
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    super::account_editor_contents(ui, app, &mut draft, false);
+                },
+            )
+        };
+        for (focused, events) in [
+            (false, vec![egui::Event::WindowFocused(false)]),
+            (
+                true,
+                vec![
+                    egui::Event::WindowFocused(false),
+                    egui::Event::WindowFocused(true),
+                ],
+            ),
+        ] {
+            app.show_password = true;
+            let visible = render(&mut app, true, vec![]);
+            assert!(!visible_text_rects(&visible, "fixture").is_empty());
+            for frame in [
+                render(&mut app, focused, events),
+                render(&mut app, true, vec![]),
+            ] {
+                assert!(visible_text_rects(&frame, "fixture").is_empty());
+                assert!(!visible_text_rects(&frame, "•••••••").is_empty());
+            }
+            assert!(!app.show_password);
+            assert_eq!(app.temp_password.as_str(), "fixture");
+        }
     }
 
     #[test]
@@ -8938,6 +10293,56 @@ mod tests {
         assert!(secure_editor.contains("egui::accesskit::Role::PasswordInput"));
         assert!(secure_editor.contains("builder.clear_value();"));
         assert!(!secure_editor.contains("WidgetInfo::text_edit"));
+    }
+
+    #[test]
+    fn email_keyboard_focus_paste_and_return_preserve_the_draft() {
+        let ctx = egui::Context::default();
+        let mut app = account_test_app(AppConfig::default());
+        let mut draft = Account::new("one@example.test");
+        let render = |draft: &mut Account, app: &mut AutoLoginApp, events| {
+            let _ = ctx.run_ui(
+                egui::RawInput {
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    assert!(!super::account_editor_contents(ui, app, draft, true));
+                },
+            );
+        };
+        let key = |key| egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        };
+        render(&mut draft, &mut app, vec![]);
+        render(&mut draft, &mut app, vec![key(egui::Key::Tab)]);
+        render(&mut draft, &mut app, vec![egui::Event::Text("!".into())]);
+        assert_eq!(draft.username, "one@example.test!");
+        render(&mut draft, &mut app, vec![key(egui::Key::ArrowLeft)]);
+        render(&mut draft, &mut app, vec![key(egui::Key::Enter)]);
+        assert!(ctx.memory(|memory| memory.focused().is_none()));
+        render(&mut draft, &mut app, vec![key(egui::Key::Tab)]);
+        render(
+            &mut draft,
+            &mut app,
+            vec![egui::Event::Paste("X\r\nY\nZ\rW".into())],
+        );
+        assert_eq!(draft.username, "one@example.testX  Y Z W!");
+        render(&mut draft, &mut app, vec![key(egui::Key::Tab)]);
+        let password_id = password_editor_id(&draft.id);
+        assert!(ctx.memory(|memory| memory.has_focus(password_id)));
+        render(
+            &mut draft,
+            &mut app,
+            vec![egui::Event::Text("A".into()), key(egui::Key::Enter)],
+        );
+        assert!(ctx.memory(|memory| memory.has_focus(password_id)));
+        render(&mut draft, &mut app, vec![egui::Event::Text("B".into())]);
+        assert_eq!(app.temp_password.as_str(), "AB");
     }
 
     fn config_with_account(has_saved_password: bool) -> AppConfig {

@@ -33,16 +33,21 @@ pub(crate) const MAX_WINDOW_HEIGHT: f32 = 32_768.0;
 const TAB_RESIZE_SECONDS: f64 = 0.18;
 const ACCESSIBILITY_REQUEST_BUTTON_SIZE: [f32; 2] = [278.0, 34.0];
 const ACCESSIBILITY_SETTINGS_BUTTON_SIZE: [f32; 2] = [248.0, 34.0];
-const ACCESSIBILITY_SETTINGS_INSTRUCTIONS: &str =
+pub(crate) const ACCESSIBILITY_SETTINGS_INSTRUCTIONS: &str =
     "Enable Windows App AutoLogin, then return here. If its switch is already on but this screen remains, select the old Windows App AutoLogin entry and click the minus (−) button. Then click the plus (+) button, add Windows App AutoLogin again, and enable it. The app checks again every second.";
-const BRIDGED_UI_STATUS_POLL_INTERVAL: Duration = Duration::from_millis(500);
-const STORAGE_RECOVERY_SIGNAL_RETRY_INTERVAL: Duration = Duration::from_secs(1);
+pub(crate) const BRIDGED_UI_STATUS_POLL_INTERVAL: Duration = Duration::from_millis(500);
+pub(crate) const STATUS_MESSAGE_SECONDS: f64 = 3.0;
+pub(crate) const ACCESSIBILITY_GRANTED_SECONDS: f64 = 5.0;
+pub(crate) const ACCESSIBILITY_MISSING_SECONDS: f64 = 8.0;
+pub(crate) const ACCESSIBILITY_MISSING_MESSAGE: &str =
+    "macOS did not grant Accessibility yet. Enable this exact app in System Settings.";
+pub(crate) const STORAGE_RECOVERY_SIGNAL_RETRY_INTERVAL: Duration = Duration::from_secs(1);
 const LOCAL_CONFIG_MUTATION_QUIESCENCE_TIMEOUT: Duration = Duration::from_secs(15);
 const BACKGROUND_MUTATION_QUEUE_CAPACITY: usize = 1;
 const MONITOR_CONTROL_QUEUE_CAPACITY: usize = 1;
 const MONITOR_CONTROL_COMPLETION_POLL_INTERVAL: Duration = Duration::from_millis(25);
-const MONITOR_CONTROL_SAFETY_STOP_RETRY_INITIAL_INTERVAL: Duration = Duration::from_millis(100);
-const MONITOR_CONTROL_SAFETY_STOP_RETRY_MAX_INTERVAL: Duration = Duration::from_secs(2);
+pub(crate) const MONITOR_CONTROL_SAFETY_STOP_RETRY_INITIAL_INTERVAL: Duration = Duration::from_millis(100);
+pub(crate) const MONITOR_CONTROL_SAFETY_STOP_RETRY_MAX_INTERVAL: Duration = Duration::from_secs(2);
 pub(crate) const CONFIG_MUTATION_RECOVERY_REASON: &str =
     "Configuration controls are unavailable until password storage recovery completes after restart.";
 const BACKGROUND_MUTATION_EXECUTOR_UNAVAILABLE_REASON: &str =
@@ -67,6 +72,15 @@ pub(crate) struct SettingsMutationGuard {
 }
 
 impl SettingsMutationGuard {
+    /// AppKit mutations run serially on the authenticated full UI child's worker.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn for_supervised_native_worker() -> Self {
+        Self {
+            phase: Arc::new(AtomicU8::new(SettingsMutationPhase::BeginPending as u8)),
+            cancel: Some(Box::new(single_instance::request_settings_mutation_cancel)),
+        }
+    }
+
     pub(crate) fn mark_begin_acknowledged(&mut self) {
         let _ = self.phase.compare_exchange(
             SettingsMutationPhase::BeginPending as u8,
@@ -445,24 +459,28 @@ where
         intent.command,
         MonitorControlCommand::Start | MonitorControlCommand::Stop
     ));
-    match request(intent.command) {
+    match send_monitor_command_safely(intent.command, &mut request) {
         Ok(()) => MonitorControlCompletion::Acknowledged(intent),
-        Err(error) => {
-            // The supervisor commits before writing its ACK. A timeout or
-            // broken connection is therefore ambiguous: the requested Start
-            // may already be live. Issue a Stop on this same background thread
-            // and treat the state as safely stopped only if that Stop receives
-            // its own acknowledgement.
-            let safety_stop_error = request(MonitorControlCommand::Stop)
-                .err()
-                .map(|error| error.to_string());
-            MonitorControlCompletion::Ambiguous {
-                intent,
-                error: error.to_string(),
-                safety_stop_error,
-            }
-        }
+        Err((error, safety_stop_error)) => MonitorControlCompletion::Ambiguous {
+            intent,
+            error,
+            safety_stop_error,
+        },
     }
+}
+
+/// The supervisor may commit before writing its acknowledgement. Both UI
+/// implementations must send a compensating Stop on the same worker.
+pub(crate) fn send_monitor_command_safely(
+    command: MonitorControlCommand,
+    mut request: impl FnMut(MonitorControlCommand) -> anyhow::Result<()>,
+) -> Result<(), (String, Option<String>)> {
+    request(command).map_err(|error| {
+        let safety_stop_error = request(MonitorControlCommand::Stop)
+            .err()
+            .map(|e| e.to_string());
+        (error.to_string(), safety_stop_error)
+    })
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -504,6 +522,7 @@ pub(crate) struct AutoLoginApp {
     pub(crate) worker_event_rx: tokio::sync::mpsc::Receiver<WorkerEvent>,
 
     pub(crate) editing_account: Option<Account>,
+    pub(crate) account_editor_original: Option<Box<Account>>,
     pub(crate) account_editor_height: Option<f32>,
     pub(crate) confirm_delete_account: Option<AccountId>,
     pub(crate) settings_draft: AppSettings,
@@ -636,6 +655,7 @@ impl AutoLoginApp {
             tray_rx,
             worker_event_rx,
             editing_account: None,
+            account_editor_original: None,
             account_editor_height: None,
             confirm_delete_account: None,
             settings_draft,
@@ -977,7 +997,7 @@ impl AutoLoginApp {
 
     pub(crate) fn set_status(&mut self, msg: impl Into<String>) {
         self.account_toggle_failure_status_sequence = None;
-        self.status_message = Some((msg.into(), 3.0));
+        self.status_message = Some((msg.into(), STATUS_MESSAGE_SECONDS));
     }
 
     fn append_status_warning(&mut self, warning: impl Into<String>) {
@@ -1838,9 +1858,8 @@ impl AutoLoginApp {
         if !self.apply_accessibility_granted_status(accessibility_status()) {
             self.log_accessibility_event("accessibility_still_missing", LogLevel::Warn);
             self.status_message = Some((
-                "macOS did not grant Accessibility yet. Enable this exact app in System Settings."
-                    .to_string(),
-                8.0,
+                ACCESSIBILITY_MISSING_MESSAGE.to_string(),
+                ACCESSIBILITY_MISSING_SECONDS,
             ));
         }
     }
@@ -1865,11 +1884,11 @@ impl AutoLoginApp {
             // The supervisor owns desired monitor intent. Its independent
             // Accessibility poll will start only when no later explicit Stop
             // has cancelled that intent; a child must not resurrect it.
-            self.status_message = Some(("Accessibility permission granted.".to_string(), 5.0));
+            self.status_message = Some(("Accessibility permission granted.".to_string(), ACCESSIBILITY_GRANTED_SECONDS));
         } else if self.worker_status == WorkerStatus::Idle {
             self.status_message = Some((
                 "Accessibility permission granted. Starting monitor.".to_string(),
-                5.0,
+                ACCESSIBILITY_GRANTED_SECONDS,
             ));
             self.send_local_monitor_control_command(MonitorControlCommand::Start);
         }
@@ -3163,6 +3182,34 @@ mod tests {
     }
 
     #[cfg(target_os = "macos")]
+    #[test]
+    fn quit_omits_the_account_editor_while_an_accepted_write_drains() {
+        let mut app = mutation_test_app(true);
+        app.accessibility_status.trusted = true;
+        app.editing_account = Some(crate::models::Account::new("draft@example.test"));
+        app.pending_account_toggle = Some(
+            crate::ui::accounts::PendingAccountToggle::inert_for_test(app.config.clone()),
+        );
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        ctx.set_embed_viewports(true);
+        crate::ui::theme::apply(&ctx);
+        let mut frame = eframe::Frame::_new_kittest();
+        for quit in [false, true] {
+            app.quit_requested = quit;
+            let output = ctx.run_ui(Default::default(), |ui| {
+                eframe::App::ui(&mut app, ui, &mut frame);
+            });
+            let tree = output.platform_output.accesskit_update.unwrap();
+            let editor_present = tree.nodes.iter().any(|(_, node)| {
+                node.role() == egui::accesskit::Role::PasswordInput
+            });
+            assert_eq!(editor_present, !quit);
+            assert!(app.settings_save_in_progress());
+        }
+    }
+
+    #[cfg(target_os = "macos")]
     fn test_panel_presentation() -> crate::macos_panel::Presentation {
         crate::macos_panel::Presentation::Panel(crate::macos_panel::PanelAnchor {
             icon_x: 900.0,
@@ -3637,6 +3684,8 @@ mod tests {
         app.quit_requested = true;
         let ctx = egui::Context::default();
         ctx.begin_pass(panel_focus_input(false, true));
+        app.dismiss_macos_panel_on_blur(&ctx, 100, None);
+        assert!(app.macos_window_visible);
         app.poll_macos_panel_focus(&ctx);
         app.keep_window_open_for_pending_settings_save(&ctx);
         app.close_after_quit_when_settings_saves_are_drained(&ctx);
@@ -5729,6 +5778,40 @@ mod tests {
         assert!(!message.contains("Contents/MacOS"));
         assert!(!message.contains("current_process_path=/"));
         assert!(!message.contains("app_bundle_path=/"));
+    }
+
+    #[test]
+    fn permission_buttons_wrap_at_default_window_width_and_keep_their_hit_areas() {
+        let mut app = mutation_test_app(false);
+        for (width, wrapped) in [(500.0, true), (640.0, false)] {
+            let ctx = egui::Context::default();
+            ctx.enable_accesskit();
+            crate::ui::theme::apply(&ctx);
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(width, 500.0),
+                )),
+                ..Default::default()
+            };
+            let output = ctx.run_ui(input, |ui| {
+                egui::CentralPanel::default()
+                    .frame(crate::ui::theme::content_frame())
+                    .show_inside(ui, |ui| show_accessibility_onboarding(ui, &mut app));
+            });
+            let tree = output.platform_output.accesskit_update.unwrap();
+            let button = |label: &str| {
+                tree.nodes
+                    .iter()
+                    .find_map(|(_, node)| (node.label() == Some(label)).then(|| node.bounds().unwrap()))
+                    .unwrap()
+            };
+            let first = button("Request Accessibility Access");
+            let second = button("Open Accessibility Settings");
+            assert_eq!((first.width(), first.height()), (278.0, 34.0));
+            assert_eq!((second.width(), second.height()), (248.0, 34.0));
+            assert_eq!(first.y1 <= second.y0, wrapped);
+        }
     }
 
     #[test]
