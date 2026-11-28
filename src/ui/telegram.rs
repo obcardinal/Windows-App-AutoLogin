@@ -14,6 +14,24 @@ const FAILED_POLL_INTERVAL: Duration = Duration::from_secs(15);
 // window closes. A system Keychain prompt can outlive those request timeouts.
 const MAX_MUTATION_WAIT: Duration = Duration::from_secs(25);
 
+#[no_mangle]
+extern "C" fn waal_telegram_mutation_timeout_ms() -> u64 {
+    MAX_MUTATION_WAIT.as_millis() as u64
+}
+
+fn refresh_interval(failed: bool) -> Duration {
+    if failed {
+        FAILED_POLL_INTERVAL
+    } else {
+        POLL_INTERVAL
+    }
+}
+
+#[no_mangle]
+extern "C" fn waal_telegram_refresh_interval_ms(failed: bool) -> u64 {
+    refresh_interval(failed).as_millis() as u64
+}
+
 type LinkResult = Result<LinkState, &'static str>;
 
 #[derive(Clone)]
@@ -58,7 +76,7 @@ pub(crate) struct TelegramSettings {
     open_failed: bool,
 }
 
-fn open_telegram(link: &str) -> bool {
+pub(crate) fn open_telegram(link: &str) -> bool {
     // The client constructs this URL from the fixed bot address and a
     // validated start payload. LaunchServices keeps it off the command line.
     NSURL::URLWithString(&NSString::from_str(link))
@@ -134,11 +152,7 @@ impl TelegramSettings {
             Err(error) => self.failure = Some((operation, error)),
         }
         if matches!(self.state, Some(LinkState::Pending { .. })) {
-            let interval = if self.failure.is_some() {
-                FAILED_POLL_INTERVAL
-            } else {
-                POLL_INTERVAL
-            };
+            let interval = refresh_interval(self.failure.is_some());
             self.next_refresh = Some(Instant::now() + interval);
         }
     }
@@ -306,6 +320,67 @@ mod tests {
     }
 
     #[test]
+    fn tab_visits_trailing_settings_actions_in_rust_widget_order() {
+        use crate::ui::iphone_sign_in;
+
+        for (device_page, expected) in [
+            (false, &["Cancel", "Open Telegram"][..]),
+            (
+                true,
+                &[
+                    "Back to Settings",
+                    "Connect iPhone…",
+                    "Refresh",
+                    "Set up automation…",
+                ][..],
+            ),
+        ] {
+            let ctx = egui::Context::default();
+            ctx.enable_accesskit();
+            theme::apply(&ctx);
+            let mut settings = TelegramSettings {
+                state: Some(pending_state()),
+                ..Default::default()
+            };
+            if device_page {
+                iphone_sign_in::set_connected_phone_for_test(&ctx);
+                iphone_sign_in::native_step(&ctx, "open", &serde_json::json!({"value": "details"}))
+                    .unwrap();
+            }
+            let mut render = |events| {
+                ctx.run_ui(
+                    egui::RawInput {
+                        events,
+                        ..Default::default()
+                    },
+                    |ui| {
+                        ui.set_width(480.0);
+                        if device_page {
+                            iphone_sign_in::show_if_open(ui);
+                        } else {
+                            settings.show(ui);
+                        }
+                    },
+                )
+            };
+            render(vec![]);
+            render(vec![]);
+            for label in expected {
+                render(vec![egui::Event::Key {
+                    key: egui::Key::Tab,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: egui::Modifiers::NONE,
+                }]);
+                let tree = render(vec![]).platform_output.accesskit_update.unwrap();
+                let (_, node) = tree.nodes.iter().find(|(id, _)| *id == tree.focus).unwrap();
+                assert_eq!(node.label(), Some(*label));
+            }
+        }
+    }
+
+    #[test]
     fn only_a_new_link_opens_telegram_once_and_pending_polls_do_not_hold_quit() {
         for (operation, left, closing, should_open) in [
             (Operation::Begin, false, false, true),
@@ -334,6 +409,60 @@ mod tests {
             assert!(settings.next_refresh.is_some());
             assert!(!settings.change_in_progress());
         }
+    }
+
+    #[test]
+    fn refresh_failure_preserves_the_press_on_a_pending_link_action() {
+        let (pending, sender) = worker(Operation::Refresh);
+        let mut settings = TelegramSettings {
+            state: Some(pending_state()),
+            worker: Some(pending),
+            ..Default::default()
+        };
+        let ctx = egui::Context::default();
+        theme::apply(&ctx);
+        let draw = |settings: &mut TelegramSettings, events| {
+            ctx.run_ui(
+                egui::RawInput {
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    ui.set_width(440.0);
+                    settings.show(ui);
+                },
+            )
+        };
+        draw(&mut settings, vec![]);
+        let output = draw(&mut settings, vec![]);
+        let pos = output
+            .shapes
+            .iter()
+            .find_map(|shape| match &shape.shape {
+                egui::Shape::Text(t) if t.galley.text() == "Cancel" => {
+                    Some(t.visual_bounding_rect().center())
+                }
+                _ => None,
+            })
+            .unwrap();
+        let press = |pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: Default::default(),
+        };
+        draw(
+            &mut settings,
+            vec![egui::Event::PointerMoved(pos), press(true)],
+        );
+        sender.send(Err(WORKER_ERROR)).unwrap();
+        settings.finish_work(false, |_| panic!("an error cannot open a link"));
+        draw(&mut settings, vec![]);
+        draw(&mut settings, vec![press(false)]);
+        let LinkState::Pending { url } = pending_state() else {
+            unreachable!()
+        };
+        assert_eq!(settings.queued_cancel.as_ref(), Some(&url));
     }
 
     #[test]

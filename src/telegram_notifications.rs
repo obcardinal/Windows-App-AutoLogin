@@ -284,6 +284,17 @@ pub(crate) fn link_state() -> Result<LinkState> {
     current_state(&entry()?, false)
 }
 
+pub(crate) fn saved_link_state() -> Result<LinkState> {
+    let _lock = link_lock()?;
+    let Some(bytes) = stored_record(&entry()?)? else {
+        return Ok(LinkState::Unlinked);
+    };
+    Ok(match SavedLink::parse(&bytes)? {
+        SavedLink::Linked(_) => LinkState::Linked,
+        SavedLink::Pending(reply) => LinkState::Pending { url: reply.url() },
+    })
+}
+
 pub(crate) fn refresh_link() -> Result<LinkState> {
     let _lock = link_lock()?;
     current_state(&entry()?, true)
