@@ -12,7 +12,11 @@ const BOT_URL: &str = "https://t.me/windows_app_autologin_bot";
 const PAIR_URL: &str = "https://obcardinal.com/windows-app-autologin/api/v1/pair";
 const UNLINK_URL: &str = "https://obcardinal.com/windows-app-autologin/api/v1/unlink";
 const NOTIFY_URL: &str = "https://obcardinal.com/windows-app-autologin/api/v1/notify";
-const SERVICE: &str = "WindowsAppAutoLogin.Telegram";
+const SERVICE: &str = if cfg!(feature = "native-ui-preview") {
+    "WindowsAppAutoLoginPreview.Telegram"
+} else {
+    "WindowsAppAutoLogin.Telegram"
+};
 const ACCOUNT: &str = "device-token";
 const CODE_LENGTH: usize = 16;
 const TOKEN_LENGTH: usize = 43;

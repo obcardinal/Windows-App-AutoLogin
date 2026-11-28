@@ -1,6 +1,10 @@
 use std::path::PathBuf;
 
-const APP_DIR_NAME: &str = "WindowsAppAutoLogin";
+const APP_DIR_NAME: &str = if cfg!(feature = "native-ui-preview") {
+    "WindowsAppAutoLoginPreview"
+} else {
+    "WindowsAppAutoLogin"
+};
 
 #[cfg(not(target_os = "macos"))]
 #[cfg_attr(target_os = "windows", allow(dead_code))]

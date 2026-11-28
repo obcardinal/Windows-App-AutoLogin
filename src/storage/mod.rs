@@ -9,8 +9,16 @@ use tracing::{debug, info, warn};
 use zeroize::Zeroize;
 use zeroize::Zeroizing;
 
-const SERVICE_NAME: &str = "WindowsAppAutoLogin";
-const FALLBACK_KEY_SERVICE_NAME: &str = "WindowsAppAutoLoginFallbackKey";
+const SERVICE_NAME: &str = if cfg!(feature = "native-ui-preview") {
+    "WindowsAppAutoLoginPreview"
+} else {
+    "WindowsAppAutoLogin"
+};
+const FALLBACK_KEY_SERVICE_NAME: &str = if cfg!(feature = "native-ui-preview") {
+    "WindowsAppAutoLoginPreviewFallbackKey"
+} else {
+    "WindowsAppAutoLoginFallbackKey"
+};
 const FALLBACK_KEY_ACCOUNT: &str = "fallback-encryption-key";
 const SCOPED_FALLBACK_KEY_ACCOUNT_PREFIX: &str = "fallback-account-key:";
 const CONFIG_FILE_NAME: &str = "config.json";

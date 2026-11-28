@@ -166,7 +166,8 @@ fn disable() -> anyhow::Result<()> {
 
 #[cfg(target_os = "macos")]
 pub(crate) fn is_enabled() -> bool {
-    current_launch_path().is_ok()
+    !cfg!(feature = "native-ui-preview")
+        && current_launch_path().is_ok()
         && current_autostart_path_is_stable()
         && launch_agent_file_exists()
         && launch_agent_matches_current_exe()
@@ -196,6 +197,11 @@ pub(crate) fn is_enabled() -> bool {
 }
 
 pub(crate) fn set_enabled(enabled: bool) -> anyhow::Result<()> {
+    #[cfg(target_os = "macos")]
+    anyhow::ensure!(
+        !cfg!(feature = "native-ui-preview"),
+        "Open at Login is available in the installed app."
+    );
     if enabled {
         enable()
     } else {
@@ -212,6 +218,9 @@ pub(crate) fn cleanup_stale() -> anyhow::Result<()> {
 
     #[cfg(target_os = "macos")]
     {
+        if cfg!(feature = "native-ui-preview") {
+            return Ok(());
+        }
         // Rebind an existing Open at Login entry before stale-item cleanup and
         // before startup reconciles the saved preference with the system state.
         let new_bundle = crate::app_identity::TRUSTED_MACOS_BUNDLE_PATH;

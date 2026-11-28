@@ -32,6 +32,9 @@ impl AccountShortcuts {
         sender: Sender<TrayCommand>,
         repaint: Option<eframe::egui::Context>,
     ) -> Option<Self> {
+        if cfg!(feature = "native-ui-preview") {
+            return None;
+        } // A review copy must not take shortcuts from the installed app.
         match GlobalDesktopShortcuts::new(move |id, shortcut| {
             if sender
                 .send(TrayCommand::OpenDesktopShortcut(id, shortcut))

@@ -110,6 +110,7 @@ image = { version = "0.25", default-features = false, features = ["ico", "png"] 
 
 [features]
 default = []
+native-ui-preview = []
 debug-fill = []
 diagnostics-ui = []
 dev-tools = ["debug-fill", "diagnostics-ui"]

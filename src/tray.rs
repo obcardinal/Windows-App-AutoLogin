@@ -220,7 +220,11 @@ pub(crate) fn setup_tray(tx: Sender<TrayCommand>) -> anyhow::Result<AppTray> {
     let icon = load_icon()?;
 
     let tray_builder = TrayIconBuilder::new()
-        .with_tooltip("Windows App AutoLogin")
+        .with_tooltip(if cfg!(feature = "native-ui-preview") {
+            "Windows App AutoLogin Preview"
+        } else {
+            "Windows App AutoLogin"
+        })
         .with_icon(icon)
         .with_icon_as_template(tray_icon_uses_template_rendering());
     #[cfg(not(target_os = "macos"))]

@@ -296,12 +296,20 @@ fn run_lightweight_supervisor() -> anyhow::Result<()> {
     .with_settings_session_token(settings_session_token)
     .with_storage_recovery_state(storage_recovery_ready)
     .with_storage_recovery_sticky_blocked(storage_recovery_sticky_blocked);
+    #[cfg(all(target_os = "macos", feature = "native-ui-preview"))]
+    {
+        // The review copy runs next to the installed supervisor. Only an
+        // explicit Start in the copy should enable its monitor.
+        supervisor.desired_monitor_running = false;
+    }
     #[cfg(target_os = "macos")]
     {
         supervisor.iphone_preparation = user_paths::config_dir().ok().map(|dir| {
             iphone_preparation::HostPreparation::new(dir.join("iphone-automation/config.json"))
         });
-        supervisor.poll_iphone_preparation(iphone_preparation::Trigger::Configuration);
+        if supervisor.desired_monitor_running {
+            supervisor.poll_iphone_preparation(iphone_preparation::Trigger::Configuration);
+        }
         // Native startup/keychain work can already service Apple events.
         // Retain the handler registered before that work, and refresh after
         // native startup as well as after finishLaunching.
@@ -766,7 +774,9 @@ struct StartupConfigLoad {
 }
 
 fn load_startup_config() -> StartupConfigLoad {
-    let _ = autostart::cleanup_stale();
+    if !cfg!(feature = "native-ui-preview") {
+        let _ = autostart::cleanup_stale();
+    }
     let mut startup_load =
         load_config_with_storage_recovery_inner_with_loader(true, storage::load_config);
     sync_startup_auto_start_with(
@@ -1215,7 +1225,7 @@ impl LightweightSupervisor {
         // monitor Start can be queued. The bootstrapped window will resume the
         // desired monitor intent; queuing Start first could admit an automation
         // attempt and make this one-shot launch time out behind quiescence.
-        if self.pending_settings_launch.is_none() {
+        if self.desired_monitor_running && self.pending_settings_launch.is_none() {
             queue_monitor_start_if_accessibility_trusted(
                 &self.worker_tx,
                 self.accessibility_trusted,
@@ -3373,14 +3383,22 @@ impl ApplicationHandler<SupervisorEvent> for LightweightSupervisor {
         if matches!(cause, StartCause::Init) {
             self.ensure_tray();
             #[cfg(target_os = "macos")]
-            if self.config.accounts.iter().any(models::Account::locked_vm_reconnect_enabled) {
+            if self.desired_monitor_running
+                && self
+                    .config
+                    .accounts
+                    .iter()
+                    .any(models::Account::locked_vm_reconnect_enabled)
+            {
                 macos_lock_screen::request_screen_recording();
             }
         }
     }
 
     fn resumed(&mut self, _event_loop: &ActiveEventLoop) {
-        self.request_startup_accessibility_once();
+        if !cfg!(feature = "native-ui-preview") || self.desired_monitor_running {
+            self.request_startup_accessibility_once();
+        }
         #[cfg(target_os = "macos")]
         {
             if let Some(registration) = &self.reopen_registration {
