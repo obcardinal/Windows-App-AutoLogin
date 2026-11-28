@@ -274,7 +274,7 @@ pub(crate) fn show_if_open(ui: &mut egui::Ui) -> Option<f32> {
         .auto_shrink([false, true])
         .show(ui, |ui| {
             if page == PhonePage::Setup {
-                super::settings::section(ui, "SHARED IPHONE", show_setup);
+                show_setup(ui);
                 return;
             }
             if page == PhonePage::Helper {
@@ -555,78 +555,89 @@ fn show_setup_with(ui: &mut egui::Ui, prepare: impl FnOnce(&egui::Context, &str)
     if form.connect.is_none() {
         form.suggest_phone(snapshot.0.get());
     }
-    ui.label("All accounts on this Mac share the iPhone you select here.");
-    ui.add_space(4.0);
-    let busy = form.connect.is_some();
-    let mut can_connect = false;
-    let mut has_phones = false;
-    let draft_before = form.draft.clone();
-    match form.phones.get() {
-        None => {
-            ui.label("Looking for paired iPhones…");
+    super::settings::section(ui, "SHARED IPHONE", |ui| {
+        ui.label(
+            egui::RichText::new(SHARED_IPHONE_CAPTION)
+                .small()
+                .color(theme::MUTED),
+        );
+        ui.add_space(4.0);
+        let busy = form.connect.is_some();
+        let mut can_connect = false;
+        let draft_before = form.draft.clone();
+        match form.phones.get() {
+            None => {
+                ui.label("Looking for paired iPhones…");
+            }
+            Some(Err(message)) => {
+                ui.add(egui::Label::new(message.as_str()).wrap());
+            }
+            Some(Ok(phones)) if phones.is_empty() => {
+                ui.label("No paired iPhones found.");
+            }
+            Some(Ok(phones)) => {
+                if matches!(
+                    snapshot.0.get(),
+                    Some(SetupInfo::Selected { name: None, .. })
+                ) && !phones.iter().any(|p| p.selected)
+                {
+                    ui.label("Your saved iPhone is unavailable. You can choose another.");
+                }
+                can_connect = ui
+                    .add_enabled_ui(!busy, |ui| phone_choice(ui, phones, &mut form.draft))
+                    .inner;
+            }
         }
-        Some(Err(message)) => {
+        if form.draft != draft_before {
+            form.feedback = None;
+        }
+
+        ui.add_space(6.0);
+        let (refresh, connect) = phone_actions(
+            ui,
+            !busy && form.phones.get().is_some(),
+            !busy && can_connect,
+            busy,
+        );
+        if let Some(device) = form.draft.as_ref().filter(|_| connect).cloned() {
+            form.start_connect(ui.ctx(), device);
+        }
+        if refresh || (returned_from_pairing && form.connect.is_none()) {
+            form = PhoneForm::discover(ui.ctx());
+            DeviceSnapshot::invalidate(ui.ctx());
+        }
+        if let Some(message) = &form.feedback {
             ui.add(egui::Label::new(message.as_str()).wrap());
         }
-        Some(Ok(phones)) if phones.is_empty() => {
-            ui.label("No paired iPhones found.");
-        }
-        Some(Ok(phones)) => {
-            has_phones = true;
-            if matches!(
-                snapshot.0.get(),
-                Some(SetupInfo::Selected { name: None, .. })
-            ) && !phones.iter().any(|p| p.selected)
-            {
-                ui.label("Your saved iPhone is unavailable. You can choose another.");
-            }
-            can_connect = ui
-                .add_enabled_ui(!busy, |ui| phone_choice(ui, phones, &mut form.draft))
-                .inner;
-        }
-    }
-    if form.draft != draft_before {
-        form.feedback = None;
-    }
+    });
 
-    if form.phones.get().is_some() {
-        let pairing = |ui: &mut egui::Ui| pairing_help(ui, form.pairing.is_none() && !busy);
-        let open_pairing = if has_phones {
-            egui::CollapsingHeader::new("Pair another iPhone")
-                .show(ui, pairing)
-                .body_returned
-                .unwrap_or(false)
-        } else {
-            pairing(ui)
-        };
-        if open_pairing {
-            form.open_pairing(ui.ctx());
-        }
-    }
-    ui.add_space(4.0);
-    let (refresh, connect) = phone_actions(
-        ui,
-        !busy && form.phones.get().is_some(),
-        !busy && can_connect,
-        busy,
-    );
-    if let Some(device) = form.draft.as_ref().filter(|_| connect).cloned() {
-        form.start_connect(ui.ctx(), device);
-    }
-    if refresh || (returned_from_pairing && form.connect.is_none()) {
-        form = PhoneForm::discover(ui.ctx());
-        DeviceSnapshot::invalidate(ui.ctx());
-    }
-    if let Some(message) = &form.feedback {
-        ui.add(egui::Label::new(message.as_str()).wrap());
+    if let Some(scan) = form.phones.get() {
+        let has_phones = scan.as_ref().is_ok_and(|phones| !phones.is_empty());
+        let enabled = form.pairing.is_none() && form.connect.is_none();
+        ui.add_space(8.0);
+        let title = if has_phones { "" } else { "PAIR YOUR IPHONE" };
+        super::settings::section(ui, title, |ui| {
+            let open_pairing = if has_phones {
+                egui::CollapsingHeader::new("Pair another iPhone")
+                    .show(ui, |ui| pairing_help(ui, enabled))
+                    .body_returned
+                    .unwrap_or(false)
+            } else {
+                pairing_help(ui, enabled)
+            };
+            if open_pairing {
+                form.open_pairing(ui.ctx());
+            }
+        });
     }
     ui.ctx().data_mut(|d| d.insert_temp(id, form));
 }
 
-const PAIRING_STEPS: [&str; 3] = [
-    "Unlock your iPhone. In Device Hub, choose + → Pair Nearby Device and confirm Trust on the phone.",
-    "With older Xcode, open Window → Devices and Simulators. A cable may be needed for the first pairing.",
-    "Keep both devices on the same Wi-Fi, disconnect any cable, then return here to connect.",
+const SHARED_IPHONE_CAPTION: &str = "Used by all accounts on this Mac.";
+const PAIRING_STEPS: [(&str, &str); 3] = [
+    ("Device Hub", "Unlock your iPhone, choose + → Pair Nearby Device, then confirm Trust on your iPhone."),
+    ("Older Xcode", "Open Window → Devices and Simulators. You may need a cable for the first pairing."),
+    ("Wi-Fi", "Unplug any cable, keep both devices on the same Wi-Fi, then return here and choose Connect iPhone."),
 ];
 const XCODE_URL: &str = "https://apps.apple.com/app/xcode/id497799835";
 const CHOOSE_IPHONE: &str = "Choose iPhone…";
@@ -634,9 +645,27 @@ const REFRESH_DEVICE_HELP: &str = "Refresh device info";
 const CONNECT_IPHONE_HELP: &str = "Connect over Wi-Fi and prepare the sign-in helper if needed.";
 
 fn pairing_help(ui: &mut egui::Ui, enabled: bool) -> bool {
-    for instruction in PAIRING_STEPS {
-        ui.label(instruction);
+    let stacked = ui.available_width() < 300.0;
+    for (index, (label, instruction)) in PAIRING_STEPS.into_iter().enumerate() {
+        if index > 0 {
+            ui.add_space(5.0);
+        }
+        let label = egui::RichText::new(label).strong();
+        if stacked {
+            ui.label(label);
+            ui.add(egui::Label::new(instruction).wrap());
+        } else {
+            ui.horizontal_top(|ui| {
+                ui.spacing_mut().item_spacing.x = 14.0;
+                ui.scope(|ui| {
+                    ui.set_width(88.0);
+                    ui.label(label);
+                });
+                ui.add(egui::Label::new(instruction).wrap());
+            });
+        }
     }
+    ui.add_space(5.0);
     ui.horizontal_wrapped(|ui| {
         let open = ui
             .add_enabled(enabled, theme::secondary_button("Open device pairing…"))
@@ -652,25 +681,17 @@ fn phone_choice(ui: &mut egui::Ui, phones: &[PairedPhone], draft: &mut Option<St
         .iter()
         .find(|phone| Some(&phone.id) == draft.as_ref());
     let popup_id = ui.make_persistent_id("paired_iphone_picker");
-    let response = ui
-        .allocate_ui_with_layout(
-            egui::vec2(ui.available_width(), 28.0),
-            egui::Layout::left_to_right(egui::Align::Center),
-            |ui| {
-                let label = ui.label("Paired iPhone");
-                super::accounts::account_editor_input_scope(ui, |ui| {
-                    super::accounts::account_picker_button(
-                        ui,
-                        popup_id,
-                        chosen.map_or(CHOOSE_IPHONE, |p| p.name.as_str()),
-                        ui.available_width(),
-                    )
-                })
-                .inner
-                .labelled_by(label.id)
-            },
+    let response = super::accounts::account_editor_input_scope(ui, |ui| {
+        super::accounts::account_picker_button(
+            ui,
+            popup_id,
+            chosen.map_or(CHOOSE_IPHONE, |p| p.name.as_str()),
+            ui.available_width(),
         )
-        .inner;
+    })
+    .inner;
+    ui.ctx()
+        .accesskit_node_builder(response.id, |node| node.set_label("Paired iPhone"));
     let frame = egui::Frame::popup(ui.style());
     let width = response.rect.width() - frame.total_margin().sum().x;
     egui::Popup::menu(&response)
@@ -716,25 +737,39 @@ fn phone_actions(
     can_connect: bool,
     busy: bool,
 ) -> (bool, bool) {
-    egui::containers::Sides::new().height(28.0).show(
-        ui,
-        |ui| {
-            ui.add_enabled(can_refresh, theme::secondary_button("Refresh iPhones"))
-                .clicked()
-        },
-        |ui| {
-            ui.add_enabled(
-                can_connect,
-                theme::primary_button(if busy {
-                    "Connecting…"
-                } else {
-                    "Connect iPhone"
-                }),
-            )
+    let refresh_title = "Refresh iPhones";
+    let connect_title = if busy {
+        "Connecting…"
+    } else {
+        "Connect iPhone"
+    };
+    let refresh = |ui: &mut egui::Ui| {
+        ui.add_enabled(can_refresh, theme::secondary_button(refresh_title))
+            .clicked()
+    };
+    let connect = |ui: &mut egui::Ui| {
+        ui.add_enabled(can_connect, theme::primary_button(connect_title))
             .on_hover_text(CONNECT_IPHONE_HELP)
             .clicked()
-        },
-    )
+    };
+    let font = egui::TextStyle::Button.resolve(ui.style());
+    let button_width = |title: &str| {
+        ui.painter()
+            .layout_no_wrap(title.into(), font.clone(), theme::TEXT)
+            .size()
+            .x
+            .ceil()
+            + 2.0 * (ui.spacing().button_padding.x + 1.0)
+    };
+    if ui.available_width()
+        < button_width(refresh_title) + button_width(connect_title) + ui.spacing().item_spacing.x
+    {
+        (refresh(ui), connect(ui))
+    } else {
+        egui::containers::Sides::new()
+            .height(28.0)
+            .show(ui, refresh, connect)
+    }
 }
 
 pub(crate) fn native_summary(ctx: &egui::Context) -> serde_json::Value {
@@ -854,7 +889,7 @@ fn native_phones(ctx: &egui::Context, op: &str, selected: Option<&str>) -> Vec<s
         }
     }
     let busy = form.connect.is_some();
-    let mut introduction = text("All accounts on this Mac share the iPhone you select here.");
+    let mut introduction = caption(SHARED_IPHONE_CAPTION);
     introduction["spaceAfter"] = 4.into();
     let mut rows = vec![introduction];
     let mut has_phones = false;
@@ -876,7 +911,7 @@ fn native_phones(ctx: &egui::Context, op: &str, selected: Option<&str>) -> Vec<s
                     "Your saved iPhone is unavailable. You can choose another.",
                 ));
             }
-            rows.push(choice(
+            let mut picker = choice(
                 "Paired iPhone",
                 "selectPhone",
                 CHOOSE_IPHONE,
@@ -886,7 +921,10 @@ fn native_phones(ctx: &egui::Context, op: &str, selected: Option<&str>) -> Vec<s
                     .iter()
                     .map(|p| json!({"id":p.id, "title":p.name, "help":p.name}))
                     .collect(),
-            ));
+            );
+            picker["showsLabel"] = false.into();
+            picker["wrapsOptions"] = false.into();
+            rows.push(picker);
             if let Some(phone) = phones.iter().find(|p| Some(&p.id) == form.draft.as_ref()) {
                 can_connect = true;
                 let mut status = caption(if phone.wifi_connected {
@@ -899,27 +937,13 @@ fn native_phones(ctx: &egui::Context, op: &str, selected: Option<&str>) -> Vec<s
             }
         }
     }
-    if form.phones.get().is_some() {
-        let mut help: Vec<_> = PAIRING_STEPS.into_iter().map(text).collect();
-        help.push(button(
-            "Open device pairing…",
-            "pair",
-            !busy && form.pairing.is_none(),
-        ));
-        help.push(json!({"kind":"link","text":"Get Xcode","url":XCODE_URL}));
-        if has_phones {
-            rows.push(json!({"kind":"disclosure","text":"Pair another iPhone","rows":help}));
-        } else {
-            rows.extend(help);
-        }
-    }
     let mut refresh = button(
         "Refresh iPhones",
         "refreshPhones",
         !busy && form.phones.get().is_some(),
     );
     refresh["startSides"] = true.into();
-    refresh["spaceBefore"] = 4.into();
+    refresh["spaceBefore"] = 6.into();
     rows.push(refresh);
     let mut connect = primary_button(
         if busy {
@@ -935,8 +959,31 @@ fn native_phones(ctx: &egui::Context, op: &str, selected: Option<&str>) -> Vec<s
     if let Some(message) = &form.feedback {
         rows.push(status_text("connectionFeedback", message));
     }
+    let mut blocks = vec![block("SHARED IPHONE", rows)];
+    if form.phones.get().is_some() {
+        let mut help: Vec<_> = PAIRING_STEPS
+            .into_iter()
+            .map(|(label, text)| json!({"kind":"step","label":label,"text":text}))
+            .collect();
+        let mut open = button(
+            "Open device pairing…",
+            "pair",
+            !busy && form.pairing.is_none(),
+        );
+        open["spaceBefore"] = 5.into();
+        help.push(open);
+        help.push(json!({"kind":"link","text":"Get Xcode","url":XCODE_URL}));
+        if has_phones {
+            let disclosure = json!({"kind":"disclosure","text":"Pair another iPhone","rows":help});
+            let mut pairing = block("", vec![disclosure]);
+            pairing["card"] = true.into();
+            blocks.push(pairing);
+        } else {
+            blocks.push(block("PAIR YOUR IPHONE", help));
+        }
+    }
     ctx.data_mut(|d| d.insert_temp(details_id(), form));
-    vec![block("SHARED IPHONE", rows)]
+    blocks
 }
 
 fn native_details(ctx: &egui::Context) -> Vec<serde_json::Value> {
@@ -1094,6 +1141,8 @@ mod tests {
         draw(vec![]);
         let initial = draw(vec![]);
         assert!(text_rect(&initial, "Open device pairing…").is_none());
+        let pair = text_rect(&initial, "Pair another iPhone").unwrap();
+        assert!(text_rect(&initial, "Connect iPhone").unwrap().bottom() < pair.top());
         let mut click = click_events(&initial, "Pair another iPhone");
         let release = click.pop().unwrap();
         draw(click);
@@ -1208,7 +1257,6 @@ mod tests {
         };
         frame(vec![]);
         let initial = frame(vec![]);
-        let field_label = text_rect(&initial, "Paired iPhone").unwrap();
         let field = text_rect(&initial, "Choose iPhone…").unwrap();
         let field_outline = |frame: &egui::FullOutput| {
             frame.shapes.iter().find_map(|shape| match &shape.shape {
@@ -1216,19 +1264,17 @@ mod tests {
                     if rect.rect.contains_rect(field)
                         && (rect.rect.height() - 28.0).abs() < 1.0 =>
                 {
-                    Some((rect.fill, rect.stroke))
+                    Some((rect.fill, rect.stroke, rect.rect.width()))
                 }
                 _ => None,
             })
         };
-        assert_eq!(
-            field_outline(&initial),
-            Some((egui::Color32::WHITE, egui::Stroke::new(1.0, theme::STROKE)))
-        );
+        let (fill, stroke, width) = field_outline(&initial).unwrap();
+        assert_eq!(fill, egui::Color32::WHITE);
+        assert_eq!(stroke, egui::Stroke::new(1.0, theme::STROKE));
         assert!(
-            (field_label.center().y - field.center().y).abs() < 2.0
-                && field_label.right() < field.left(),
-            "label {field_label:?}, choice {field:?}"
+            (width - 300.0).abs() < 1.0,
+            "The device field should fill its card"
         );
         let refresh = text_rect(&initial, "Refresh iPhones").unwrap();
         let save = text_rect(&initial, "Connect iPhone").unwrap();
@@ -1249,6 +1295,38 @@ mod tests {
         assert!(text_rect(&selected, "Connected over Wi-Fi").is_some());
         frame(click_events(&selected, "Connect iPhone"));
         assert_eq!(requests, vec![Some(phones[0].id.clone())]);
+    }
+
+    #[test]
+    fn connection_actions_and_pairing_steps_fit_the_available_width() {
+        let ctx = egui::Context::default();
+        theme::apply(&ctx);
+        for width in [192.0, 300.0, 500.0] {
+            let frame = ctx.run_ui(Default::default(), |ui| {
+                ui.set_width(width);
+                phone_actions(ui, true, true, false);
+                pairing_help(ui, true);
+            });
+            let refresh = text_rect(&frame, "Refresh iPhones").unwrap();
+            let connect = text_rect(&frame, "Connect iPhone").unwrap();
+            if width == 192.0 {
+                assert!(refresh.bottom() < connect.top());
+            } else {
+                assert!((refresh.center().y - connect.center().y).abs() < 2.0);
+                assert!(refresh.right() < connect.left());
+            }
+            for (label, instruction) in PAIRING_STEPS {
+                let title = text_rect(&frame, label).unwrap();
+                let detail = text_rect(&frame, instruction).unwrap();
+                if width < 300.0 {
+                    assert!(title.bottom() <= detail.top());
+                } else {
+                    assert!((title.top() - detail.top()).abs() < 2.0);
+                    assert!((detail.left() - title.left() - 102.0).abs() < 3.0);
+                }
+                assert!(detail.right() <= title.left() + width + 1.0);
+            }
+        }
     }
 
     #[test]
@@ -1490,12 +1568,34 @@ mod tests {
         });
         let no_phones = call("tick", json!({}));
         let rows = no_phones["blocks"][0]["rows"].as_array().unwrap();
-        assert!(rows.windows(3).any(|group| group[0]["text"] == "Get Xcode"
-            && group[1]["action"] == "refreshPhones"
-            && group[1]["startSides"] == true
-            && group[2]["action"] == "connect"
-            && group[2]["enabled"] == false));
+        assert_eq!(rows[0]["text"], SHARED_IPHONE_CAPTION);
+        assert_eq!(rows[0]["muted"], true);
+        assert!(rows
+            .windows(2)
+            .any(|group| group[0]["action"] == "refreshPhones"
+                && group[0]["startSides"] == true
+                && group[1]["action"] == "connect"
+                && group[1]["enabled"] == false));
+        let pairing = &no_phones["blocks"][1];
+        assert_eq!(pairing["title"], "PAIR YOUR IPHONE");
+        assert_eq!(pairing["rows"][0]["label"], PAIRING_STEPS[0].0);
+        assert!(pairing["rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["action"] == "pair"));
         ctx.data_mut(|d| d.insert_temp(details_id(), form));
+        let paired = call("tick", json!({}));
+        let picker = paired["blocks"][0]["rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["action"] == "selectPhone")
+            .unwrap();
+        assert_eq!(picker["text"], "Paired iPhone");
+        assert_eq!(picker["showsLabel"], false);
+        assert_eq!(paired["blocks"][1]["card"], true);
+        assert_eq!(paired["blocks"][1]["rows"][0]["kind"], "disclosure");
         let connect_enabled = |view: serde_json::Value| {
             let connect = view["blocks"][0]["rows"]
                 .as_array()
@@ -1670,6 +1770,7 @@ mod tests {
             assert!(text_rect(&setup, "Mac requirements").is_none());
             for text in [
                 "SHARED IPHONE",
+                "PAIR YOUR IPHONE",
                 "Refresh iPhones",
                 "Open device pairing…",
                 "Get Xcode",

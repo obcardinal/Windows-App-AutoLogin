@@ -212,6 +212,7 @@ final class NativePhoneWizard: NSViewController {
     private var sectionRows: [Int: NSStackView] = [:]
     private var currentActions: [String: WizardDescriptor] = [:]
     private var actionLines: [NSStackView] = []
+    private var pairingSteps: [(row: NSStackView, titleWidth: NSLayoutConstraint, detailWidth: NSLayoutConstraint)] = []
     private var deviceHeader: (stack: NSStackView, actions: NSStackView)?
     private var focusTargets: [NSUserInterfaceItemIdentifier: NSControl] = [:]
     private var showError = ""
@@ -393,6 +394,7 @@ final class NativePhoneWizard: NSViewController {
             for (index, block) in blocks.enumerated() { addBlock(block, index: index) }
         }
         actionLines.removeAll { !$0.isDescendant(of: body) }
+        pairingSteps.removeAll { !$0.row.isDescendant(of: body) }
         focusTargets = focusTargets.filter { $0.value.isDescendant(of: body) }
         currentActions = currentActions.filter { focusTargets[NSUserInterfaceItemIdentifier($0.key)] != nil }
         updateSize()
@@ -413,6 +415,19 @@ final class NativePhoneWizard: NSViewController {
 
     private func updateSize() {
         let width = max(1, view.bounds.width - 18)
+        for step in pairingSteps {
+            let available = width - 20 - (step.row.enclosingDisclosure ? 18 : 0)
+            let horizontal = available >= 300
+            let orientation: NSUserInterfaceLayoutOrientation = horizontal ? .horizontal : .vertical
+            if step.row.orientation != orientation {
+                step.titleWidth.isActive = false
+                step.detailWidth.isActive = false
+                step.row.orientation = orientation
+                step.row.alignment = horizontal ? .firstBaseline : .leading
+                step.row.spacing = horizontal ? 14 : 3
+                (horizontal ? step.titleWidth : step.detailWidth).isActive = true
+            }
+        }
         for line in actionLines {
             let needed = line.arrangedSubviews.reduce(CGFloat(max(0, line.arrangedSubviews.count - 1)) * line.spacing) {
                 $0 + (($1 as? WizardProgress)?.unwrappedWidth ?? max(0, $1.intrinsicContentSize.width))
@@ -448,10 +463,11 @@ final class NativePhoneWizard: NSViewController {
 
     private func addBlock(_ block: WizardDescriptor, index: Int) {
         let rows = block["rows"] as? [WizardDescriptor] ?? []
+        let name = block["title"] as? String ?? ""
         if let previous = body.arrangedSubviews.last {
-            body.setCustomSpacing((block["title"] as? String ?? "").isEmpty ? 10 : 18, after: previous)
+            body.setCustomSpacing(name.isEmpty ? 10 : 18, after: previous)
         }
-        guard let name = block["title"] as? String, !name.isEmpty else {
+        guard !name.isEmpty || block["card"] as? Bool == true else {
             addRows(rows, to: body, prefix: String(index))
             return
         }
@@ -467,9 +483,11 @@ final class NativePhoneWizard: NSViewController {
         stack.orientation = .vertical
         stack.alignment = .leading
         stack.spacing = 3
-        let label = NSTextField(labelWithAttributedString: NativeTheme.sectionHeading(name))
-        label.isSelectable = true
-        body.addArrangedSubview(label)
+        if !name.isEmpty {
+            let label = NSTextField(labelWithAttributedString: NativeTheme.sectionHeading(name))
+            label.isSelectable = true
+            body.addArrangedSubview(label)
+        }
         if let trailing = block["trailingActions"] as? [WizardDescriptor] {
             let nameAndStatus = NSStackView()
             nameAndStatus.orientation = .vertical
@@ -549,14 +567,19 @@ final class NativePhoneWizard: NSViewController {
                     }
                     line = progress
                 } else if kind == "step" {
+                    let pairing = renderedPage == "phones"
                     let title = NSTextField(labelWithString: row["label"] as? String ?? "")
-                    title.font = NativeTheme.font(14)
-                    title.textColor = .black
+                    title.font = NativeTheme.font(14, semibold: pairing)
+                    title.textColor = pairing ? NativeTheme.text : .black
                     title.isSelectable = true
                     let columns = NSStackView(views: [title, label])
                     columns.alignment = .firstBaseline
                     columns.spacing = 14
-                    title.widthAnchor.constraint(equalToConstant: 106).isActive = true
+                    let titleWidth = title.widthAnchor.constraint(equalToConstant: pairing ? 88 : 106)
+                    titleWidth.isActive = true
+                    if pairing {
+                        pairingSteps.append((columns, titleWidth, label.widthAnchor.constraint(equalTo: columns.widthAnchor)))
+                    }
                     line = columns
                 } else {
                     line = label
@@ -591,7 +614,7 @@ final class NativePhoneWizard: NSViewController {
                 picker.action = #selector(choiceChanged(_:))
                 picker.popupHost = popupHost ?? view
                 picker.maximumListHeight = 180
-                picker.wrapsPopupChoices = row["showsLabel"] as? Bool == false
+                picker.wrapsPopupChoices = row["wrapsOptions"] as? Bool ?? (row["showsLabel"] as? Bool == false)
                 picker.popupWillOpen = { [weak self, weak picker] in self?.trackingPicker = picker }
                 picker.popupDidClose = { [weak self, weak picker] in self?.didClose(picker) }
                 picker.setNativeAccessibilityLabel(text)
@@ -634,6 +657,7 @@ final class NativePhoneWizard: NSViewController {
                 button.setAccessibilityExpanded(open)
                 button.cell?.setAccessibilityExpanded(open)
                 stack.addArrangedSubview(button)
+                button.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
                 if open {
                     let body = DisclosureBody()
                     stack.addArrangedSubview(body)

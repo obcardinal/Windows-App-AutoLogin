@@ -1157,7 +1157,9 @@ fn storage_cleanup_warning(from_use_keyring: bool, to_use_keyring: bool) -> Stri
 
 #[cfg(target_os = "macos")]
 pub(super) fn section(ui: &mut egui::Ui, title: &str, add_contents: impl FnOnce(&mut egui::Ui)) {
-    ui.label(theme::section_label(title));
+    if !title.is_empty() {
+        ui.label(theme::section_label(title));
+    }
     settings_card(ui, egui::Margin::same(SETTINGS_CARD_PADDING), add_contents);
 }
 

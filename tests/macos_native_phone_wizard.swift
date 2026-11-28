@@ -44,6 +44,7 @@ enum NativeCore {
     static var instructions = false
     static var preparing = false
     static let deviceName = String(repeating: "Fixture iPhone ", count: 6)
+    static let scopeCaption = "Used by all accounts on this Mac."
     static let pairingInstruction = "Unlock your iPhone. In Device Hub, choose + → Pair Nearby Device and confirm Trust on the phone."
 
     static func phoneWizard(_ action: String, value: String?) throws -> [String: Any] {
@@ -65,18 +66,6 @@ enum NativeCore {
                         ["kind": "button", "text": "Cancel", "action": "cancel", "enabled": true]
                     ]]]]
         }
-        if noPhones {
-            return ["page": "phones", "title": "iPhone connection", "backTitle": "Back to Settings",
-                    "backEnabled": true, "blocks": [["title": "Shared iPhone", "rows": [
-                        ["kind": "text", "text": "No paired iPhones found."],
-                        ["kind": "text", "text": pairingInstruction],
-                        ["kind": "button", "text": "Open device pairing…", "action": "pair"],
-                        ["kind": "link", "text": "Get Xcode", "url": "https://apps.apple.com/app/xcode/id497799835"],
-                        ["kind": "button", "text": "Refresh iPhones", "action": "refreshPhones", "startSides": true],
-                        ["kind": "button", "text": "Connect iPhone", "action": "connect", "enabled": false,
-                         "help": "Connect over Wi-Fi and prepare the sign-in helper if needed."]
-                    ]]]]
-        }
         if instructions {
             return ["page": "details", "title": "iPhone sign-in", "backTitle": "Back to Settings",
                     "backEnabled": true, "blocks": [["title": "SHARED IPHONE", "rows": [
@@ -91,22 +80,32 @@ enum NativeCore {
                         ["kind": "step", "label": "Before sign-in", "text": "Unlock your iPhone on the same Wi-Fi as your Mac."]
                     ]], ["title": "", "rows": [["kind": "text", "text": "Footer", "muted": true]]]]]
         }
+        var connection: [[String: Any]] = [["kind": "text", "text": scopeCaption, "muted": true]]
+        if noPhones {
+            connection.append(["kind": "text", "text": "No paired iPhones found."])
+        } else {
+            connection.append(["kind": "choice", "text": "Paired iPhone", "action": "pick", "selected": selected,
+                               "enabled": choicesEnabled, "showsLabel": false, "wrapsOptions": false, "placeholder": "Choose iPhone…",
+                               "options": available.map { ["id": $0, "title": "Fixture iPhone", "help": "Fixture iPhone", "shortTitle": "Phone " + $0] }])
+            connection.append(["kind": "progress", "labelID": "prepareProgress", "text": detail])
+        }
+        connection.append(["kind": "button", "text": "Refresh iPhones", "action": "refreshPhones", "startSides": true])
+        connection.append(["kind": "button", "action": "connect", "text": "Connect iPhone", "enabled": !noPhones, "primary": true,
+                           "help": "Connect over Wi-Fi and prepare the sign-in helper if needed."])
+        if let pairingError { connection.append(["kind": "text", "text": pairingError, "labelID": "connectionFeedback"]) }
+        let steps: [[String: Any]] = [
+            ["kind": "step", "label": "Device Hub", "text": pairingInstruction],
+            ["kind": "step", "label": "Older Xcode", "text": "Window → Devices and Simulators"],
+            ["kind": "step", "label": "Wi-Fi", "text": "Fixture pairing help"],
+            ["kind": "button", "text": "Open device pairing…", "action": "pair", "enabled": canOpenPairing],
+            ["kind": "link", "text": "Get Xcode", "url": "https://apps.apple.com/app/xcode/id497799835"]
+        ]
+        let pairing: [String: Any] = noPhones ? ["title": "PAIR YOUR IPHONE", "rows": steps] :
+            ["title": "", "card": true, "rows": [["kind": "disclosure", "text": "Pair another iPhone", "rows": steps]]]
         return [
             "page": page, "pendingExit": cleanup, "title": page == "phones" ? "iPhone connection" : "Set up automation",
             "backTitle": "Back to Settings", "backEnabled": backEnabled,
-            "blocks": [["title": "Shared iPhone", "rows": [
-                ["kind": "progress", "labelID": "prepareProgress", "text": detail],
-                ["kind": "choice", "text": "Paired iPhone", "action": "pick", "selected": selected, "enabled": choicesEnabled,
-                 "placeholder": "Choose iPhone…",
-                 "options": available.map { ["id": $0, "title": "Fixture iPhone", "help": "Fixture iPhone", "shortTitle": "Phone " + $0] }],
-                ["kind": "disclosure", "text": "Pair another iPhone", "rows": [
-                    ["kind": "text", "text": "Fixture pairing help"],
-                    ["kind": "button", "text": "Open device pairing…", "action": "pair", "enabled": canOpenPairing],
-                    ["kind": "link", "text": "Get Xcode", "url": "https://apps.apple.com/app/xcode/id497799835"]
-                ]],
-                ["kind": "button", "action": "connect", "text": "Connect iPhone", "enabled": true, "primary": true,
-                 "help": "Connect over Wi-Fi and prepare the sign-in helper if needed."]
-            ] + (pairingError.map { [["kind": "text", "text": $0, "labelID": "connectionFeedback"]] } ?? [])]]
+            "blocks": [["title": "SHARED IPHONE", "rows": connection], pairing]
         ]
     }
 }
@@ -147,14 +146,34 @@ private enum WizardTest {
         wizard.open()
         precondition(NativeCore.calls.last?.0 == "open" && NativeCore.calls.last?.1 == nil)
         wizard.view.layoutSubtreeIfNeeded()
-        precondition(hasText("Shared iPhone") && picker().selectedItem?.representedObject as? String == "a")
-        for caption in ["iPhone connection", "Shared iPhone", "Paired iPhone"] {
+        precondition(!hasText("Paired iPhone") && picker().selectedItem?.representedObject as? String == "a")
+        for caption in ["iPhone connection", "SHARED IPHONE", NativeCore.scopeCaption] {
             let label = controls().compactMap { $0 as? NSTextField }.first { $0.stringValue == caption }!
             precondition(label.isSelectable && !label.isEditable)
+            if caption == NativeCore.scopeCaption { precondition(label.textColor == NativeTheme.muted) }
         }
         precondition(picker().cell?.title == "Phone a" && picker().selectedItem?.title == "Fixture iPhone")
         precondition(accessibleCell(picker()).accessibilityLabel() == "Paired iPhone")
         precondition(accessibleCell(picker()).accessibilityValue() as? String == "Phone a")
+        let cards = controls().compactMap { $0 as? NSBox }
+        precondition(cards.count == 2)
+        let connectionCard = cards.first { picker().isDescendant(of: $0) }!
+        let pairingCard = cards.first { button("Pair another iPhone").isDescendant(of: $0) }!
+        let originalPhoneSize = wizard.view.frame.size
+        for width: CGFloat in [552, 340, 230] {
+            wizard.view.setFrameSize(NSSize(width: width, height: originalPhoneSize.height))
+            wizard.view.layoutSubtreeIfNeeded()
+            func frame(_ view: NSView) -> NSRect { view.convert(view.bounds, to: wizard.view) }
+            let field = frame(picker()), card = frame(connectionCard)
+            let connect = button("Connect iPhone"), refresh = button("Refresh iPhones")
+            precondition(connectionCard !== pairingCard && card.minY > frame(pairingCard).maxY)
+            precondition(refresh.isDescendant(of: connectionCard) && connect.isDescendant(of: connectionCard))
+            precondition(abs(field.minX - card.minX - (card.maxX - field.maxX)) < 1 &&
+                         field.width >= card.width - 22, "The phone menu should span the padded card")
+            precondition(frame(refresh).maxY < field.minY && frame(connect).maxY < field.minY)
+        }
+        wizard.view.setFrameSize(originalPhoneSize)
+        wizard.view.layoutSubtreeIfNeeded()
         let spinner = controls().compactMap { $0 as? NativeSpinner }.first!
         precondition(spinner.bounds.size == NSSize(width: 28, height: 28) && spinner.accessibilityRole() == .progressIndicator)
         let arc = spinner.arc(at: 0.25)
@@ -247,7 +266,8 @@ private enum WizardTest {
             controls().compactMap { $0 as? NSTextField }.first { $0.stringValue == "Fixture pairing help" }!
         }
         let disclosureFrame = button("Pair another iPhone").convert(button("Pair another iPhone").bounds, to: wizard.view)
-        let helpAlignment = helpLabel().superview!.convert(helpLabel().alignmentRect(forFrame: helpLabel().frame), to: wizard.view)
+        let stepTitle = controls().compactMap { $0 as? NSTextField }.first { $0.stringValue == "Device Hub" }!
+        let helpAlignment = stepTitle.superview!.convert(stepTitle.alignmentRect(forFrame: stepTitle.frame), to: wizard.view)
         precondition(abs(helpAlignment.minX - disclosureFrame.minX - 18) < 0.01, "Expanded help uses the Rust disclosure indent")
         let linkHover = NSEvent.enterExitEvent(with: .mouseEntered, location: linkPoint, modifierFlags: [], timestamp: 1,
             windowNumber: window.windowNumber, context: nil, eventNumber: 1, trackingNumber: 0, userData: nil)!
@@ -264,6 +284,7 @@ private enum WizardTest {
         func progressLabel() -> NSTextField {
             controls().compactMap { $0 as? NSTextField }.first { $0.stringValue == NativeCore.detail }!
         }
+        _ = progressLabel().scrollToVisible(progressLabel().bounds)
         progressLabel().selectText(nil)
         (progressLabel().currentEditor() as! NSTextView).setSelectedRange(.init(location: 1, length: 3),
                                                                           affinity: .upstream, stillSelecting: false)
@@ -422,11 +443,18 @@ private enum WizardTest {
         NativeCore.noPhones = true
         reopened.tick()
         let actions = flatten(reopened.view).compactMap { $0 as? NSButton }
-        let note = flatten(reopened.view).compactMap { $0 as? NSTextField }.first { $0.stringValue == NativeCore.pairingInstruction }!
+        let fields = flatten(reopened.view).compactMap { $0 as? NSTextField }
+        let note = fields.first { $0.stringValue == NativeCore.pairingInstruction }!
+        let stepLabel = fields.first { $0.stringValue == "Device Hub" }!
         let pair = actions.first { $0.title == "Open device pairing…" }!
         let link = actions.first { $0.title == "Get Xcode" }!
         let refresh = actions.first { $0.title == "Refresh iPhones" }!
         let connect = actions.first { $0.title == "Connect iPhone" }!
+        let emptyCards = flatten(reopened.view).compactMap { $0 as? NSBox }
+        precondition(emptyCards.count == 2 && !actions.contains { $0.title == "Pair another iPhone" } &&
+                     fields.contains { $0.stringValue == "PAIR YOUR IPHONE" })
+        let guide = emptyCards.first { pair.isDescendant(of: $0) }!
+        precondition(note.isDescendant(of: guide) && link.isDescendant(of: guide) && !connect.isDescendant(of: guide))
         precondition(!connect.isEnabled && connect.toolTip == nil,
                      "The connection action's hover hint applies only when a device can be connected")
         func rect(_ control: NSView) -> NSRect { control.convert(control.bounds, to: reopened.view) }
@@ -435,7 +463,14 @@ private enum WizardTest {
             reopened.view.layoutSubtreeIfNeeded()
             let wrapped = note.cell!.cellSize(forBounds: NSRect(x: 0, y: 0, width: note.bounds.width, height: 10000))
             precondition(note.bounds.height >= wrapped.height, "The last lines of pairing instructions must remain readable")
-            precondition(rect(pair).midY != rect(refresh).midY, "Pairing help and connection actions need independent rows")
+            precondition(rect(refresh).minY > rect(guide).maxY && rect(connect).minY > rect(guide).maxY,
+                         "Connection actions must precede the pairing guide")
+            if width == 230 {
+                precondition(rect(note).maxY <= rect(stepLabel).minY && abs(rect(note).minX - rect(stepLabel).minX) <= 1,
+                             "Narrow pairing instructions must wrap below the step title")
+            } else {
+                precondition(rect(stepLabel).maxX < rect(note).minX)
+            }
             for control in [pair, link, refresh, connect] {
                 precondition(rect(control).minX >= 10 && rect(control).maxX <= CGFloat(width) - 10, "Action clipped at width \(width): \(control.title)")
             }
