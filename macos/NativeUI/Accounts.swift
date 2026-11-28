@@ -1655,6 +1655,7 @@ final class AccountDraftEditor: NSWindowController, NSWindowDelegate, NSTextFiel
         accountList = owner
         let window = AccountEditorWindow(contentRect: NSRect(x: 0, y: 0, width: 480, height: 450),
                               styleMask: [.titled, .closable, .miniaturizable], backing: .buffered, defer: false)
+        window.colorSpace = .sRGB
         window.title = existing ? "Edit Account" : "Add Account"
         window.isReleasedWhenClosed = false
         super.init(window: window)

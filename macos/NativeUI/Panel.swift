@@ -419,6 +419,8 @@ final class NativePanel: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     private func buildPanel() {
         panel = AccountsPanel(contentRect: NSRect(x: 0, y: 0, width: minimumPanelWidth, height: 204),
                               styleMask: [.borderless], backing: .buffered, defer: false)
+        // The theme uses sRGB. Let the compositor convert it to the display profile.
+        panel.colorSpace = .sRGB
         panel.title = title
         panel.isReleasedWhenClosed = false
         panel.isFloatingPanel = true
