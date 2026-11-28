@@ -184,6 +184,63 @@ mod tests {
     }
 
     #[test]
+    fn pointer_activation_ignores_holds_and_drags_that_return_to_the_control() {
+        for kind in ["button", "switch", "segment"] {
+            let ctx = egui::Context::default();
+            theme::apply(&ctx);
+            let mut checked = false;
+            let mut frame = |time, events| {
+                let mut state = None;
+                let _ = ctx.run_ui(
+                    egui::RawInput {
+                        time: Some(time),
+                        events,
+                        ..Default::default()
+                    },
+                    |ui| {
+                        let response = match kind {
+                            "button" => ui.add(theme::primary_button("Add Account")),
+                            "switch" => switch(ui, &mut checked, "Enable account"),
+                            _ => theme::segment(ui, "Settings", None, false),
+                        };
+                        state = Some((response.rect.center(), response.clicked()));
+                    },
+                );
+                state.unwrap()
+            };
+            let (point, _) = frame(0.0, vec![]);
+            let press = || {
+                vec![
+                    egui::Event::PointerMoved(point),
+                    pointer_button(point, true),
+                ]
+            };
+            frame(1.0, press());
+            assert!(
+                !frame(2.0, vec![pointer_button(point, false)]).1,
+                "{kind} held"
+            );
+            frame(3.0, press());
+            frame(
+                3.1,
+                vec![egui::Event::PointerMoved(point + egui::vec2(9.0, 0.0))],
+            );
+            frame(3.2, vec![egui::Event::PointerMoved(point)]);
+            assert!(
+                !frame(3.3, vec![pointer_button(point, false)]).1,
+                "{kind} dragged"
+            );
+            frame(4.0, press());
+            let near = point + egui::vec2(2.0, 0.0);
+            frame(4.1, vec![egui::Event::PointerMoved(near)]);
+            assert!(
+                frame(4.2, vec![pointer_button(near, false)]).1,
+                "{kind} clicked"
+            );
+        }
+    }
+
+    #[test]
     fn switch_pointer_click_toggles_once_and_reports_change() {
         for initial in [false, true] {
             let ctx = egui::Context::default();
@@ -220,6 +277,16 @@ mod tests {
             assert!(activated.changed());
             assert!(activated.has_focus());
             assert_eq!(activated.id, first.id);
+            let repeat = egui::Event::Key {
+                key,
+                physical_key: None,
+                pressed: true,
+                repeat: true,
+                modifiers: egui::Modifiers::SHIFT,
+            };
+            let activated = frame(&ctx, &mut checked, true, vec![repeat]);
+            assert!(activated.changed());
+            assert!(!checked);
         }
     }
 

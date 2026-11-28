@@ -11,3 +11,5 @@ compile_error!("diagnostics-ui is development-only in release builds; enable rel
 pub mod diagnose;
 #[cfg(all(target_os = "macos", feature = "diagnostics-ui"))]
 mod macos_identity;
+
+pub mod ui_fonts;

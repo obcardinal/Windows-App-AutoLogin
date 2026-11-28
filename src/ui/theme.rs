@@ -1,6 +1,6 @@
 use crate::models::MonitorControlState;
 use eframe::egui;
-use std::sync::Arc;
+use windows_app_autologin::ui_fonts::SEMIBOLD;
 
 pub const ACCENT: egui::Color32 = egui::Color32::from_rgb(54, 87, 198);
 pub const ACCENT_SOFT: egui::Color32 = egui::Color32::from_rgb(233, 238, 255);
@@ -14,10 +14,9 @@ const TAB_RAIL: egui::Color32 = egui::Color32::from_rgb(238, 240, 245);
 const TOOLBAR_HOVER: egui::Color32 = egui::Color32::from_rgb(226, 230, 238);
 const TAB_PRESSED: egui::Color32 = egui::Color32::from_rgb(205, 213, 225);
 pub(super) const WINDOW_MARGIN: i8 = 9;
-const SEMIBOLD: &str = "Inter Semibold";
 
 pub fn apply(ctx: &egui::Context) {
-    apply_fonts(ctx);
+    ctx.set_fonts(windows_app_autologin::ui_fonts::definitions());
     egui_extras::install_image_loaders(ctx);
 
     let mut style = egui::Style::default();
@@ -71,28 +70,6 @@ pub fn apply(ctx: &egui::Context) {
     // our light palette in its own slot before the first native frame.
     ctx.set_theme(egui::Theme::Light);
     ctx.set_global_style(style);
-}
-
-fn apply_fonts(ctx: &egui::Context) {
-    let mut fonts = egui::FontDefinitions::default();
-    let inter = egui::FontData::from_static(include_bytes!("../../assets/fonts/InterVariable.ttf"));
-    let fallback = fonts.families[&egui::FontFamily::Proportional].clone();
-    for (name, weight, family) in [
-        ("Inter", 430.0, egui::FontFamily::Proportional),
-        (SEMIBOLD, 620.0, egui::FontFamily::Name(SEMIBOLD.into())),
-    ] {
-        let face = inter.clone().tweak(egui::FontTweak {
-            hinting_override: Some(true),
-            coords: egui::epaint::text::VariationCoords::new([(b"wght", weight)]),
-            ..Default::default()
-        });
-        fonts.font_data.insert(name.into(), Arc::new(face));
-        let mut faces = fallback.clone();
-        faces.insert(0, name.into());
-        fonts.families.insert(family, faces);
-    }
-
-    ctx.set_fonts(fonts);
 }
 
 pub fn top_bar_frame() -> egui::Frame {
@@ -500,6 +477,128 @@ pub fn message_color(msg: &str) -> egui::Color32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn click_at(pos: egui::Pos2) -> Vec<egui::Event> {
+        let button = |pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        vec![egui::Event::PointerMoved(pos), button(true), button(false)]
+    }
+
+    #[test]
+    fn action_click_radius_uses_five_logical_points_around_the_control() {
+        let ctx = egui::Context::default();
+        apply(&ctx);
+        let render = |events| {
+            let mut controls = Vec::new();
+            let _ = ctx.run_ui(
+                egui::RawInput {
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    ui.spacing_mut().item_spacing.y = 18.0;
+                    controls.push(ui.add(primary_button("Request Accessibility Access")));
+                    controls.push(ui.add(secondary_button("Open Accessibility Settings")));
+                    controls.push(ui.add(danger_button("Delete")));
+                    controls.push(ui.add(monitor_button(MonitorControlState::Running)));
+                    controls.push(ui.add(crate::ui::accounts::add_account_button));
+                    controls.push(crate::ui::toggle::switch(ui, &mut false, "Enable account"));
+                    #[cfg(target_os = "macos")]
+                    controls.push(crate::ui::accounts::account_picker_button(
+                        ui,
+                        egui::Id::new("test_picker"),
+                        "Choose device…",
+                        200.0,
+                    ));
+                },
+            );
+            controls
+        };
+        for (index, action) in render(vec![]).into_iter().enumerate() {
+            let edge = action.rect.right_center();
+            for (point, expected) in [
+                (edge + egui::vec2(5.0, 0.0), true),
+                (edge + egui::vec2(6.0, 0.0), false),
+                (action.rect.right_bottom() + egui::vec2(4.0, 4.0), false),
+            ] {
+                assert_eq!(
+                    render(click_at(point))[index].clicked(),
+                    expected,
+                    "control {index} at {point}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn tab_click_radius_resolves_the_rail_edges_and_segment_gaps() {
+        for toolbar in [true, false] {
+            let ctx = egui::Context::default();
+            ctx.enable_accesskit();
+            apply(&ctx);
+            let tabs = [(1, "Accounts"), (2, "Settings")];
+            let render = |events| {
+                let mut choice = 0;
+                let output = ctx.run_ui(
+                    egui::RawInput {
+                        events,
+                        screen_rect: Some(egui::Rect::from_min_size(
+                            egui::Pos2::ZERO,
+                            egui::vec2(552.0, 300.0),
+                        )),
+                        ..Default::default()
+                    },
+                    |ui| {
+                        ui.add_space(20.0);
+                        if toolbar {
+                            segmented_control(ui, |ui| {
+                                for (id, label) in tabs {
+                                    if segment(ui, label, None, false).clicked() {
+                                        choice = id;
+                                    }
+                                }
+                            });
+                        } else {
+                            choice = section_switcher(ui, &tabs, choice);
+                        }
+                    },
+                );
+                (choice, output)
+            };
+            let initial = render(vec![]).1.platform_output.accesskit_update.unwrap();
+            let tab = |label| {
+                let rect = initial
+                    .nodes
+                    .iter()
+                    .find(|(_, node)| node.label() == Some(label))
+                    .and_then(|(_, node)| node.bounds())
+                    .unwrap();
+                egui::Rect::from_min_max(
+                    egui::pos2(rect.x0 as f32, rect.y0 as f32),
+                    egui::pos2(rect.x1 as f32, rect.y1 as f32),
+                )
+            };
+            let first = tab("Accounts");
+            let second = tab("Settings");
+            let middle = first.right_center().lerp(second.left_center(), 0.5);
+            for (point, expected) in [
+                (second.center_bottom() + egui::vec2(0.0, 5.0), 2),
+                (second.center_bottom() + egui::vec2(0.0, 6.0), 0),
+                (middle - egui::vec2(0.25, 0.0), 1),
+                (middle, 2),
+            ] {
+                assert_eq!(
+                    render(click_at(point)).0,
+                    expected,
+                    "toolbar {toolbar} at {point}"
+                );
+            }
+        }
+    }
 
     #[test]
     fn settings_switcher_centers_capsules_and_keeps_all_labels_visible() {
