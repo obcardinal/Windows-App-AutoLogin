@@ -72,11 +72,14 @@ const ACCOUNT_EDITOR_CONTROL_HEIGHT: f32 = 28.0;
 const ACCOUNT_EDITOR_LABEL_ICON_GAP: f32 = 4.0;
 const ACCOUNT_EDITOR_TOGGLE_WIDTH: f32 = 38.0;
 #[cfg(target_os = "macos")]
-const ACCOUNT_2FA_HELP: &str = "AutoLogin enters the Microsoft Authenticator number on your unlocked iPhone over Wi-Fi. Use Face ID if prompted.";
+const ACCOUNT_2FA_HELP: &str =
+    "AutoLogin enters the Microsoft Authenticator number on your iPhone over Wi-Fi.";
 #[cfg(target_os = "macos")]
-const RECONNECT_HELP: &str = "While this VM is in focus, AutoLogin checks for the Windows password screen, even if you step away. When it detects the screen, it closes and reopens the VM window.";
+const RECONNECT_HELP: &str =
+    "AutoLogin closes and reopens the VM when it detects the Windows password screen.";
 #[cfg(target_os = "macos")]
-const VM_MOUSE_HELP: &str = "Requires a selected VM device. While Monitor is running, moves the pointer in that VM every 4 minutes without switching windows. AutoLogin identifies the device of each open VM before allowing movement and remembers it until the window closes.";
+const VM_MOUSE_HELP: &str =
+    "Monitor moves the pointer in this VM every 4 minutes without switching windows.";
 #[cfg(target_os = "macos")]
 const SCREEN_RECORDING_PERMISSION_CACHE: &str = "locked_vm_screen_recording_permission";
 const ACTION_ICON_SIZE: f32 = 16.0;
@@ -3039,7 +3042,14 @@ fn account_editor_contents(
                 true,
                 "Move mouse in VM",
                 "Move the pointer in the selected VM every 4 minutes.",
-                |ui| account_info_button(ui, "Move mouse in VM", VM_MOUSE_HELP, None),
+                |ui| {
+                    account_info_button(
+                        ui,
+                        "Move mouse in VM",
+                        VM_MOUSE_HELP,
+                        &[("Which window", "AutoLogin matches the window to your selected VM device until the window closes.")],
+                    )
+                },
             );
         }
 
@@ -3066,7 +3076,13 @@ fn account_editor_contents(
                     ui,
                     "Use iPhone",
                     ACCOUNT_2FA_HELP,
-                    Some("Choose your iPhone in Settings → 2FA → Devices."),
+                    &[
+                        (
+                            "On your iPhone",
+                            "Keep it unlocked. Use Face ID if prompted.",
+                        ),
+                        ("Device", "Choose your iPhone in Settings → 2FA → Devices."),
+                    ],
                 )
             },
         );
@@ -3133,7 +3149,7 @@ fn account_editor_fields(
 }
 
 #[cfg(target_os = "macos")]
-fn account_info_button(ui: &mut egui::Ui, title: &str, body: &str, note: Option<&str>) {
+fn account_info_button(ui: &mut egui::Ui, title: &str, summary: &str, sections: &[(&str, &str)]) {
     let label = format!("About {title}");
     let icon = theme::toolbar_icon(egui::include_image!("../../assets/icons/info.svg"))
         .alt_text(&label)
@@ -3147,21 +3163,37 @@ fn account_info_button(ui: &mut egui::Ui, title: &str, body: &str, note: Option<
         .on_hover_cursor(egui::CursorIcon::PointingHand)
     })
     .inner;
+    let frame = egui::Frame::popup(ui.style())
+        .inner_margin(12)
+        .corner_radius(8);
+    let content_width =
+        (ui.ctx().content_rect().width() - frame.total_margin().sum().x).clamp(1.0, 320.0);
     let popup = egui::Popup::from_toggle_button_response(&response)
         .align(egui::emath::RectAlign::BOTTOM_START)
         .gap(4.0)
-        .frame(
-            egui::Frame::popup(ui.style())
-                .inner_margin(10)
-                .corner_radius(8),
-        )
+        .frame(frame)
         .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside);
     let shown = popup.show(|ui| {
-        ui.set_width(266.0);
-        ui.label(egui::RichText::new(title).strong());
-        ui.add(egui::Label::new(body).wrap());
-        if let Some(note) = note {
-            account_editor_help(ui, note);
+        ui.set_width(content_width);
+        ui.spacing_mut().item_spacing.y = 3.0;
+        let heading = |text: &str, size, color| {
+            egui::RichText::new(text)
+                .text_style(egui::TextStyle::Button)
+                .size(size)
+                .color(color)
+        };
+        let paragraph = |text: &str| {
+            egui::Label::new(egui::RichText::new(text).size(13.0).color(theme::TEXT)).wrap()
+        };
+        ui.label(heading(title, 16.0, theme::TEXT));
+        ui.add(paragraph(summary));
+        ui.add(egui::Separator::default().spacing(10.0));
+        for (index, &(label, body)) in sections.iter().enumerate() {
+            if index > 0 {
+                ui.add_space(5.0);
+            }
+            ui.label(heading(label, 12.0, theme::MUTED));
+            ui.add(paragraph(body));
         }
     });
     if shown.is_none() {
@@ -3239,7 +3271,14 @@ fn show_locked_vm_reconnect(
             enabled,
             label,
             hint,
-            |ui| account_info_button(ui, label, RECONNECT_HELP, None),
+            |ui| {
+                account_info_button(
+                    ui,
+                    label,
+                    RECONNECT_HELP,
+                    &[("When it runs", "Monitor checks the focused VM, even while you’re away.")],
+                )
+            },
         );
         if !supported {
             account_editor_help(ui, "Automatic reconnect requires macOS 14 or later.");
@@ -3325,9 +3364,20 @@ fn show_device_target_field(
         let note = if account_count <= 1 {
             "With one account, the address is optional."
         } else {
-            "With multiple accounts, Reconnect uses this address to identify the locked desktop."
+            "With multiple accounts, the address identifies the locked desktop."
         };
-        account_info_button(ui, "VM device", "Enter and your shortcut open the selected desktop. AutoLogin reads its Remote PC address from Windows App when you choose it.", Some(note));
+        account_info_button(
+            ui,
+            "VM device",
+            "Enter and your shortcut open this desktop.",
+            &[
+                (
+                    "Remote PC",
+                    "Choosing a desktop imports its address from Windows App.",
+                ),
+                ("Reconnect", note),
+            ],
+        );
         label
     });
     let response = show_device_picker(
@@ -6346,6 +6396,7 @@ mod tests {
         render(&mut account, click(info_center));
         let opened = render(&mut account, vec![]);
         assert_eq!(visible_text_rects(&opened, super::RECONNECT_HELP).len(), 1);
+        assert_eq!(visible_text_rects(&opened, "When it runs").len(), 1);
         assert!(!account.reconnect_locked_vm);
         assert_eq!(opens.get(), 0);
         render(&mut account, click(info_center));
@@ -9516,7 +9567,7 @@ mod tests {
             )));
             assert_eq!(shortcut.x_range(), remote_pc.x_range());
 
-            let vm_help = "Enter and your shortcut open the selected desktop. AutoLogin reads its Remote PC address from Windows App when you choose it.";
+            let vm_help = "Enter and your shortcut open this desktop.";
             assert!(visible_text_rects(&frame, vm_help).is_empty());
             for (saved_accounts, dismiss, guidance) in [
                 (
@@ -9527,14 +9578,26 @@ mod tests {
                 (
                     vec![Account::new("other@example.test")],
                     click(heading),
-                    "With multiple accounts, Reconnect uses this address to identify the locked desktop.",
+                    "With multiple accounts, the address identifies the locked desktop.",
                 ),
             ] {
                 app.config.accounts = saved_accounts;
                 assert!(!render(&mut app, click(vm_info.center())).1);
                 let (opened, _, _) = render(&mut app, vec![]);
-                assert_eq!(visible_text_rects(&opened, vm_help).len(), 1);
-                assert_eq!(visible_text_rects(&opened, guidance).len(), 1);
+                let summary = visible_text_rects(&opened, vm_help)[0];
+                let address = visible_text_rects(
+                    &opened,
+                    "Choosing a desktop imports its address from Windows App.",
+                )[0];
+                let reconnect = visible_text_rects(&opened, "Reconnect")[0];
+                let note = visible_text_rects(&opened, guidance)[0];
+                assert!(
+                    summary.bottom() < address.top() && address.bottom() + 6.0 <= reconnect.top()
+                );
+                assert!(reconnect.bottom() < note.top());
+                for text in [address, reconnect, note] {
+                    assert!((text.left() - summary.left()).abs() <= 1.0);
+                }
                 let mut outside_click = click(heading);
                 let release = outside_click.pop().unwrap();
                 let (pressed, _, _) = render(&mut app, outside_click);
@@ -9562,6 +9625,7 @@ mod tests {
             assert!(!render(&mut app, click(edge + egui::vec2(5.0, 0.0))).1);
             let (opened, _, _) = render(&mut app, vec![]);
             assert_eq!(visible_text_rects(&opened, super::VM_MOUSE_HELP).len(), 1);
+            assert_eq!(visible_text_rects(&opened, "Which window").len(), 1);
             // The same click on the anchor toggles the open popup closed.
             assert!(!render(&mut app, click(edge + egui::vec2(5.0, 0.0))).1);
             let (closed, _, _) = render(&mut app, vec![]);
@@ -9615,6 +9679,8 @@ mod tests {
                 visible_text_rects(&opened, super::ACCOUNT_2FA_HELP).len(),
                 1
             );
+            assert_eq!(visible_text_rects(&opened, "On your iPhone").len(), 1);
+            assert_eq!(visible_text_rects(&opened, "Device").len(), 1);
             assert_eq!(switch_node(&opened).1, egui::accesskit::Toggled::False);
             assert!(!render(&mut app, escape()).1);
             let (closed, _, _) = render(&mut app, vec![]);

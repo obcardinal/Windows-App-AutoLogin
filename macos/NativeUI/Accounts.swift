@@ -248,7 +248,118 @@ private final class AccountActionButton: IconButton {
     }
 }
 
+private struct AccountHelp {
+    let summary: String
+    let sections: [(heading: String, body: String)]
+
+    var accessibilityText: String {
+        ([summary] + sections.map { $0.heading + "\n" + $0.body }).joined(separator: "\n\n")
+    }
+
+    static func vmDevice(singleAccount: Bool) -> Self {
+        Self(summary: "Enter and your shortcut open this desktop.", sections: [
+            ("Remote PC", "Choosing a desktop imports its address from Windows App."),
+            ("Reconnect", singleAccount ? "With one account, the address is optional."
+                                       : "With multiple accounts, the address identifies the locked desktop.")
+        ])
+    }
+}
+
+private final class AccountHelpPopover: NSView {
+    private final class Document: NSStackView {
+        override var isFlipped: Bool { true }
+    }
+
+    private let stack = Document()
+    private let scroll = NSScrollView()
+    private var sectionBodies: [NSTextField] = []
+    private lazy var documentWidth = stack.widthAnchor.constraint(equalToConstant: 1)
+    private let inset: CGFloat = 12
+
+    init(title: String, help: AccountHelp) {
+        super.init(frame: .zero)
+        scroll.identifier = NSUserInterfaceItemIdentifier("accountHelp")
+        scroll.drawsBackground = false
+        scroll.scrollerStyle = .overlay
+        scroll.autohidesScrollers = true
+        scroll.autoresizingMask = [.width, .height]
+        addSubview(scroll)
+        stack.orientation = .vertical
+        stack.alignment = .leading
+        stack.spacing = 3
+        stack.edgeInsets = NSEdgeInsets(top: inset, left: inset, bottom: inset, right: inset)
+        scroll.documentView = stack
+        documentWidth.isActive = true
+
+        func addText(_ value: String, size: CGFloat, color: NSColor = textColor, bold: Bool = false) -> NSTextField {
+            let field = NSTextField(wrappingLabelWithString: value)
+            field.font = NativeTheme.font(size, semibold: bold)
+            field.textColor = color
+            field.isSelectable = true
+            field.focusRingType = .none
+            field.setContentCompressionResistancePriority(.required, for: .vertical)
+            stack.addArrangedSubview(field)
+            field.widthAnchor.constraint(equalTo: stack.widthAnchor, constant: -2 * inset).isActive = true
+            return field
+        }
+        _ = addText(title, size: 15, bold: true)
+        let summary = addText(help.summary, size: 13)
+        stack.setCustomSpacing(9, after: summary)
+        let divider = NSBox()
+        divider.boxType = .separator
+        stack.addArrangedSubview(divider)
+        divider.widthAnchor.constraint(equalTo: summary.widthAnchor).isActive = true
+        stack.setCustomSpacing(9, after: divider)
+        for section in help.sections {
+            _ = addText(section.heading, size: 12, color: muted, bold: true)
+            let body = addText(section.body, size: 13)
+            sectionBodies.append(body)
+            stack.setCustomSpacing(9, after: body)
+        }
+    }
+
+    required init?(coder: NSCoder) { fatalError("Use init(title:help:)") }
+
+    override func draw(_ dirtyRect: NSRect) {
+        let outline = NSBezierPath(roundedRect: bounds.insetBy(dx: 0.5, dy: 0.5), xRadius: 8, yRadius: 8)
+        NSColor.white.setFill()
+        outline.fill()
+        borderColor.setStroke()
+        outline.stroke()
+    }
+
+    func updateBodies(_ help: AccountHelp) {
+        for (field, section) in zip(sectionBodies, help.sections) where field.stringValue != section.body {
+            NativeLabelSelection.updateValue(of: field, to: section.body)
+        }
+    }
+
+    func fit(in available: NSSize) -> NSSize {
+        let width = max(2 * inset + 1, min(320 + 2 * inset, available.width))
+        documentWidth.constant = width
+        for case let field as NSTextField in stack.arrangedSubviews {
+            field.preferredMaxLayoutWidth = width - 2 * inset
+        }
+        let height = ceil(stack.fittingSize.height)
+        scroll.hasVerticalScroller = height > available.height
+        stack.setFrameSize(NSSize(width: width, height: height))
+        return NSSize(width: width, height: min(height, available.height))
+    }
+}
+
 private final class AccountInfoButton: IconButton {
+    var help: AccountHelp {
+        didSet { setNativeAccessibilityHelp(help.accessibilityText) }
+    }
+
+    init(title: String, help: AccountHelp) {
+        self.help = help
+        super.init(symbol: "info", help: "About " + title)
+        setNativeAccessibilityHelp(help.accessibilityText)
+    }
+
+    required init?(coder: NSCoder) { fatalError("Use init(title:help:)") }
+
     override var alignmentRectInsets: NSEdgeInsets { NSEdgeInsetsZero }
     private var hovered = false
     var showingHelp = false {
@@ -1637,10 +1748,9 @@ final class AccountDraftEditor: NSWindowController, NSWindowDelegate, NSTextFiel
     private var permissionObserver: NSObjectProtocol?
     private var permissionRetry: Timer?
     private var permissionGeneration = 0
-    private var helpBubble: NSStackView?
+    private var helpBubble: AccountHelpPopover?
     private weak var helpAnchor: AccountInfoButton?
-    private weak var helpNote: NSTextField?
-    private lazy var deviceInfo = info("VM device", "")
+    private lazy var deviceInfo = info("VM device", .vmDevice(singleAccount: true))
     private let revealLabel = PasswordReveal()
     private var editorIsKey = false
     private var passwordRevealed = false
@@ -1754,10 +1864,12 @@ final class AccountDraftEditor: NSWindowController, NSWindowDelegate, NSTextFiel
         reconnect.action = #selector(reconnectChanged)
         reconnectRow = switchRow("Reconnect when locked", reconnect,
             hint: "Reconnect this desktop when its window is in focus and Windows is locked.",
-            "While this VM is in focus, AutoLogin checks for the Windows password screen, even if you step away. When it detects the screen, it closes and reopens the VM window.")
+            AccountHelp(summary: "AutoLogin closes and reopens the VM when it detects the Windows password screen.",
+                        sections: [("When it runs", "Monitor checks the focused VM, even while you’re away.")]))
         movementRow = switchRow("Move mouse in VM", movement,
             hint: "Move the pointer in the selected VM every 4 minutes.",
-            "Requires a selected VM device. While Monitor is running, moves the pointer in that VM every 4 minutes without switching windows. AutoLogin identifies the device of each open VM before allowing movement and remembers it until the window closes.")
+            AccountHelp(summary: "Monitor moves the pointer in this VM every 4 minutes without switching windows.",
+                        sections: [("Which window", "AutoLogin matches the window to your selected VM device until the window closes.")]))
         permission.title = "Open System Settings…"
         permission.applyStyle(.secondary)
         permission.target = self
@@ -1834,7 +1946,10 @@ final class AccountDraftEditor: NSWindowController, NSWindowDelegate, NSTextFiel
             permission, permissionFailure, movementRow, separator, row("Open desktop", shortcutControls, labelFor: shortcut), shortcutDetails
         ])
         card("2FA", [switchRow("Use iPhone", iPhone, hint: "Use the iPhone selected in Settings for this account.",
-            "AutoLogin enters the Microsoft Authenticator number on your unlocked iPhone over Wi-Fi. Use Face ID if prompted.\n\nChoose your iPhone in Settings → 2FA → Devices.")])
+            AccountHelp(summary: "AutoLogin enters the Microsoft Authenticator number on your iPhone over Wi-Fi.", sections: [
+                ("On your iPhone", "Keep it unlocked. Use Face ID if prompted."),
+                ("Device", "Choose your iPhone in Settings → 2FA → Devices.")
+            ]))])
         feedback.font = NativeTheme.font(14); feedback.textColor = NativeTheme.danger
         feedback.isHidden = true
         body.addArrangedSubview(feedback)
@@ -1871,7 +1986,7 @@ final class AccountDraftEditor: NSWindowController, NSWindowDelegate, NSTextFiel
         ) { [weak self] _ in self?.checkPermission(request: false) }
     }
 
-    private func switchRow(_ title: String, _ control: NativeSwitch, hint: String, _ details: String) -> NSView {
+    private func switchRow(_ title: String, _ control: NativeSwitch, hint: String, _ details: AccountHelp) -> NSView {
         let text = label(title)
         control.controlSize = .small
         control.setAccessibilityLabel(title)
@@ -1885,9 +2000,8 @@ final class AccountDraftEditor: NSWindowController, NSWindowDelegate, NSTextFiel
         return row
     }
 
-    private func info(_ title: String, _ hint: String) -> AccountInfoButton {
-        let button = AccountInfoButton(symbol: "info", help: "About " + title)
-        button.setNativeAccessibilityHelp(hint)
+    private func info(_ title: String, _ help: AccountHelp) -> AccountInfoButton {
+        let button = AccountInfoButton(title: title, help: help)
         NSLayoutConstraint.activate([
             button.widthAnchor.constraint(equalToConstant: 24),
             button.heightAnchor.constraint(equalToConstant: 28)
@@ -1897,25 +2011,7 @@ final class AccountDraftEditor: NSWindowController, NSWindowDelegate, NSTextFiel
             let wasOpen = self.helpAnchor === button
             self.closeHelp()
             guard !wasOpen, let surface = self.formScroll.superview else { return }
-            let paragraphs = (button.accessibilityHelp() ?? "").components(separatedBy: "\n\n")
-            let bubble = NSStackView(views: [label(title, weight: .semibold)])
-            bubble.orientation = .vertical
-            bubble.alignment = .leading
-            bubble.spacing = 4
-            bubble.edgeInsets = NSEdgeInsets(top: 10, left: 10, bottom: 10, right: 10)
-            for (index, paragraph) in paragraphs.enumerated() {
-                let text = NSTextField(wrappingLabelWithString: paragraph)
-                text.isSelectable = true
-                text.focusRingType = .none
-                text.font = NativeTheme.font(index == 0 ? 14 : 12.5)
-                text.textColor = index == 0 ? textColor : muted
-                let width = max(1, min(266, surface.bounds.width - 20))
-                text.preferredMaxLayoutWidth = width
-                text.widthAnchor.constraint(equalToConstant: width).isActive = true
-                bubble.addArrangedSubview(text)
-                if index == 1 { self.helpNote = text }
-            }
-            roundView(bubble, color: .white, radius: 8, bordered: true)
+            let bubble = AccountHelpPopover(title: title, help: button.help)
             surface.addSubview(bubble)
             self.helpBubble = bubble
             self.helpAnchor = button
@@ -1928,7 +2024,7 @@ final class AccountDraftEditor: NSWindowController, NSWindowDelegate, NSTextFiel
     @objc private func positionHelp() {
         guard let bubble = helpBubble, let surface = bubble.superview, let button = helpAnchor else { return }
         let anchor = button.convert(button.bounds, to: surface)
-        let size = bubble.fittingSize
+        let size = bubble.fit(in: surface.bounds.size)
         let y = anchor.minY >= size.height + 4 ? anchor.minY - size.height - 4 : anchor.maxY + 4
         bubble.frame = NSRect(x: max(0, min(anchor.minX, surface.bounds.maxX - size.width)),
                               y: max(0, min(y, surface.bounds.maxY - size.height)),
@@ -1938,7 +2034,6 @@ final class AccountDraftEditor: NSWindowController, NSWindowDelegate, NSTextFiel
     private func closeHelp() {
         helpAnchor?.showingHelp = false
         helpAnchor = nil
-        helpNote = nil
         helpBubble?.removeFromSuperview()
         helpBubble = nil
     }
@@ -1964,13 +2059,9 @@ final class AccountDraftEditor: NSWindowController, NSWindowDelegate, NSTextFiel
     }
 
     func updateDeviceHelp(accountCount: Int) {
-        let note = accountCount + (isNew ? 1 : 0) <= 1
-            ? "With one account, the address is optional."
-            : "With multiple accounts, Reconnect uses this address to identify the locked desktop."
-        let message = "Enter and your shortcut open the selected desktop. AutoLogin reads its Remote PC address from Windows App when you choose it.\n\n" + note
-        deviceInfo.setNativeAccessibilityHelp(message)
-        if helpAnchor === deviceInfo, let helpNote, helpNote.stringValue != note {
-            NativeLabelSelection.updateValue(of: helpNote, to: note)
+        deviceInfo.help = .vmDevice(singleAccount: accountCount + (isNew ? 1 : 0) <= 1)
+        if helpAnchor === deviceInfo {
+            helpBubble?.updateBodies(deviceInfo.help)
             positionHelp()
         }
     }

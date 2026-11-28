@@ -149,6 +149,37 @@ private func choose(_ control: NSControl) {
     precondition(control.sendAction(action, to: control.target))
 }
 
+private func verifyHelpLayout(for button: NSButton, in window: NSWindow) -> (summary: NSTextField, lastDetail: NSTextField) {
+    let surface = (window.contentView as! NativeZoomHost).content
+    surface.layoutSubtreeIfNeeded()
+    let popup = descendants(surface).compactMap { $0 as? NSScrollView }.first { $0.identifier?.rawValue == "accountHelp" }!
+    let document = popup.documentView!
+    let fields = descendants(document).compactMap { $0 as? NSTextField }
+    let title = String(button.accessibilityLabel()!.dropFirst("About ".count))
+    let headings = ["VM device": ["Remote PC", "Reconnect"], "Reconnect when locked": ["When it runs"],
+                    "Move mouse in VM": ["Which window"], "Use iPhone": ["On your iPhone", "Device"]][title]!
+    let groups = button.accessibilityHelp()!.components(separatedBy: "\n\n")
+    let details = groups.dropFirst().map { $0.components(separatedBy: "\n") }
+    precondition(details.allSatisfy { $0.count == 2 } && details.map { $0[0] } == headings)
+    let ordered = ([title, groups[0]] + details.flatMap { $0 }).map { text in fields.first { $0.stringValue == text }! }
+    precondition(ordered.allSatisfy(\.isSelectable))
+    func rect(_ view: NSView) -> NSRect { view.convert(view.bounds, to: document) }
+    func above(_ first: NSView, _ second: NSView) -> Bool {
+        document.isFlipped ? rect(first).maxY <= rect(second).minY : rect(first).minY >= rect(second).maxY
+    }
+    let divider = descendants(document).compactMap { $0 as? NSBox }.first { $0.boxType == .separator }!
+    precondition(above(ordered[1], divider) && above(divider, ordered[2]))
+    precondition(zip(ordered, ordered.dropFirst()).allSatisfy { above($0.0, $0.1) },
+                 "Each heading and its text should occupy a separate row in the help for \(title)")
+    for field in ordered {
+        let wrapped = field.cell!.cellSize(forBounds: .init(x: 0, y: 0, width: field.bounds.width, height: 10000))
+        precondition(field.bounds.height + 1 >= wrapped.height && rect(field).minX >= 9 &&
+                     rect(field).maxX <= popup.contentView.bounds.width - 9, "Clipped help for \(title)")
+    }
+    precondition(surface.bounds.contains(popup.convert(popup.bounds, to: surface)))
+    return (ordered[1], ordered.last!)
+}
+
 private func hostAccountTable(_ table: AccountsController) -> NSWindow {
     let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 550, height: 260),
                           styleMask: [.titled], backing: .buffered, defer: false)
@@ -198,6 +229,27 @@ do {
         precondition(frame.minX == 126 && frame.width == 336 && frame.height == 28)
         let caption = views.compactMap { $0 as? NSTextField }.first { $0.stringValue == "VM device" }!
         precondition(caption.bounds.width >= caption.cell!.cellSize.width, "VM device must be fully visible beside its info button")
+        if existing {
+            let infoButtons = views.compactMap { $0 as? NSButton }.filter { $0.accessibilityLabel()?.hasPrefix("About ") == true }
+            precondition(infoButtons.count == 4)
+            for width in [480, 300] {
+                draft.fitContent(in: .init(width: width, height: 900))
+                for button in infoButtons {
+                    choose(button)
+                    _ = verifyHelpLayout(for: button, in: window)
+                    if width == 300 && button.accessibilityLabel() == "About VM device" {
+                        draft.fitContent(in: .init(width: width, height: 160))
+                        let help = verifyHelpLayout(for: button, in: window)
+                        let scroll = help.lastDetail.enclosingScrollView!
+                        precondition(scroll.documentView!.bounds.height > scroll.contentView.bounds.height)
+                        help.lastDetail.scrollToVisible(help.lastDetail.bounds)
+                        precondition(!help.lastDetail.visibleRect.isEmpty, "The last help section must be reachable by scrolling")
+                        draft.fitContent(in: .init(width: width, height: 900))
+                    }
+                    choose(button)
+                }
+            }
+        }
         let input = views.compactMap { $0 as? NativePasswordField }.first!
         precondition(window.makeFirstResponder(input))
         precondition(input.superview?.layer?.borderColor == NativeTheme.accent.cgColor,
@@ -304,24 +356,23 @@ for button in helpButtons {
         choose(button)
         button.mouseExited(with: hover)
         precondition(button.toolTip == nil && button.layer?.borderWidth == 1)
-        let sections = button.accessibilityHelp()!.components(separatedBy: "\n\n")
         func textFields() -> [NSTextField] { descendants(editorWindow.contentView!).compactMap { $0 as? NSTextField } }
-        let paragraphs = sections.map { section in textFields().first { $0.stringValue == section }! }
-        precondition(paragraphs.allSatisfy(\.isSelectable) && paragraphs.count == 2)
-        paragraphs[1].selectText(nil)
-        let reader = paragraphs[1].currentEditor() as! NativeLabelTextView
+        let (summary, detail) = verifyHelpLayout(for: button, in: editorWindow)
+        detail.selectText(nil)
+        let reader = detail.currentEditor() as! NativeLabelTextView
         reader.selectedRange = .init(location: 2, length: 0)
         let board = NSPasteboard.withUniqueName()
-        precondition(reader.copy(to: board) && board.string(forType: .string) == sections[1])
+        precondition(reader.copy(to: board) && board.string(forType: .string) == detail.stringValue)
         board.releaseGlobally()
         if button.accessibilityLabel() == "About VM device" {
             let selected = NSRange(location: 5, length: 3)
             reader.setSelectedRange(selected, affinity: .upstream, stillSelecting: false)
             editor.updateDeviceHelp(accountCount: 2)
-            precondition(paragraphs[1].stringValue.contains("With multiple accounts") && paragraphs[1].currentEditor() === reader)
+            precondition(detail.stringValue == "With multiple accounts, the address identifies the locked desktop." &&
+                         detail.currentEditor() === reader)
             precondition(reader.selectedRange() == selected && reader.selectionAffinity == .upstream)
             precondition((reader.string as NSString).substring(with: selected) == "mul")
-            precondition(paragraphs[0].stringValue == sections[0])
+            precondition(summary.stringValue == "Enter and your shortcut open this desktop.")
             editor.updateDeviceHelp(accountCount: 1)
             precondition((reader.string as NSString).substring(with: reader.selectedRange()) == "one")
         }
@@ -329,7 +380,7 @@ for button in helpButtons {
             windowNumber: editorWindow.windowNumber, context: nil, characters: "\u{1b}", charactersIgnoringModifiers: "\u{1b}",
             isARepeat: false, keyCode: 53)!
         precondition(editorWindow.performKeyEquivalent(with: escape))
-        precondition(!textFields().contains { $0 === paragraphs[1] } && !editorWindow.isVisible && !editorWindow.isKeyWindow)
+        precondition(!textFields().contains { $0 === detail } && !editorWindow.isVisible && !editorWindow.isKeyWindow)
     } else { button.mouseExited(with: hover) }
     precondition(button.toolTip == button.accessibilityLabel() && button.layer?.borderWidth == 0)
 }
