@@ -474,9 +474,6 @@ class NativeClickButton: NSButton {
 
     private var style: NativeButtonStyle?
     private var styleTracking: NSTrackingArea?
-    private var styleHovered = false {
-        didSet { if style != nil && oldValue != styleHovered { needsDisplay = true } }
-    }
     // The diagnostics toolbar can wrap a caption within the space left on its
     // current row. Keep the action's original title for accessibility.
     var titleRows: [String] = [] { didSet { if titleRows != oldValue { needsDisplay = true } } }
@@ -502,30 +499,30 @@ class NativeClickButton: NSButton {
         return .init(width: NativeTheme.layoutWidth(title, size: font!.pointSize) + 24, height: 28)
     }
 
-    override func viewWillMove(toWindow newWindow: NSWindow?) {
-        // Removing a page can detach a hovered button before AppKit sends mouseExited.
-        if newWindow !== window { styleHovered = false }
-        super.viewWillMove(toWindow: newWindow)
+    private var pointerIsOverButton: Bool {
+        guard let window, window.isKeyWindow, !isHiddenOrHasHiddenAncestor,
+              let root = window.contentView else { return false }
+        let point = window.mouseLocationOutsideOfEventStream
+        guard visibleRect.contains(convert(point, from: nil)) else { return false }
+        let hit = root.hitTest(root.superview?.convert(point, from: nil) ?? point)
+        return hit === self || hit?.isDescendant(of: self) == true
     }
 
     override func updateTrackingAreas() {
         super.updateTrackingAreas()
-        guard style != nil, let window, window.isKeyWindow, !isHiddenOrHasHiddenAncestor else {
-            styleHovered = false
-            return
-        }
-        let pointer = convert(window.mouseLocationOutsideOfEventStream, from: nil)
-        styleHovered = visibleRect.contains(pointer)
+        if style != nil { needsDisplay = true }
     }
 
+    // Opening or resizing a form can queue tracking events for an earlier layout.
+    // Use them to redraw, then hit-test the pointer against the current layout.
     override func mouseEntered(with event: NSEvent) {
         super.mouseEntered(with: event)
-        styleHovered = true
+        if style != nil { needsDisplay = true }
     }
 
     override func mouseExited(with event: NSEvent) {
         super.mouseExited(with: event)
-        styleHovered = false
+        if style != nil { needsDisplay = true }
     }
 
     override func highlight(_ flag: Bool) { super.highlight(flag); if style != nil { needsDisplay = true } }
@@ -536,7 +533,7 @@ class NativeClickButton: NSButton {
         guard let style else { super.draw(dirtyRect); return }
         let focused = isEnabled && window?.isKeyWindow == true && window?.firstResponder === self
         let pressed = isEnabled && isHighlighted
-        let hovered = isEnabled && styleHovered
+        let hovered = isEnabled && pointerIsOverButton
         let fill: NSColor
         let outline: NSColor
         let ink: NSColor

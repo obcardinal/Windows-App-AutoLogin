@@ -1066,15 +1066,14 @@ private func verifyDraftAndPhoneNavigation(in app: NSApplication) {
         let entered = NSEvent.enterExitEvent(with: .mouseEntered, location: point, modifierFlags: [], timestamp: 1,
             windowNumber: panel.windowNumber, context: nil, eventNumber: 1, trackingNumber: 0, userData: nil)!
         action.mouseEntered(with: entered)
-        let hover = fillBrightness()
-        precondition(hover < idle, "\(title) should show fresh hover feedback")
+        precondition(fillBrightness() == idle, "A queued enter must not highlight \(title) in an inactive panel")
         func click(_ type: NSEvent.EventType, at time: TimeInterval) -> NSEvent {
             NSEvent.mouseEvent(with: type, location: point, modifierFlags: [], timestamp: time,
                 windowNumber: panel.windowNumber, context: nil, eventNumber: 1, clickCount: 1, pressure: 1)!
         }
         action.mouseDown(with: click(.leftMouseDown, at: 1))
         let pressed = fillBrightness()
-        precondition(pressed != hover && pressed != idle, "\(title) should show press feedback")
+        precondition(pressed != idle, "\(title) should show press feedback")
         action.mouseUp(with: click(.leftMouseUp, at: 1.1))
         precondition(action.window == nil && !panel.isVisible && !panel.isKeyWindow)
     }

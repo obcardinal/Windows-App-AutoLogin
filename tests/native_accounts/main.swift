@@ -187,6 +187,57 @@ private func hostAccountTable(_ table: AccountsController) -> NSWindow {
     return window
 }
 
+private func verifyDraftButtonHover(in editor: NSWindow) {
+    final class PointerWindow: NSWindow {
+        var pointer = NSPoint.zero
+        override var mouseLocationOutsideOfEventStream: NSPoint { pointer }
+        override var isKeyWindow: Bool { true }
+    }
+    let root = editor.contentView!
+    let window = PointerWindow(contentRect: root.bounds, styleMask: [.titled], backing: .buffered, defer: false)
+    editor.contentView = nil
+    window.contentView = root
+    defer {
+        precondition(!window.isVisible && !editor.isVisible)
+        window.contentView = nil
+        editor.contentView = root
+    }
+    root.layoutSubtreeIfNeeded()
+    let buttons = descendants(root).compactMap { $0 as? AccountFormButton }
+    let record = buttons.first { $0.title == "Record Shortcut" }!
+    let cancel = buttons.first { $0.title == "Cancel" }!
+    func center(_ button: NSButton) -> NSPoint {
+        button.convert(NSPoint(x: button.bounds.midX, y: button.bounds.midY), to: nil)
+    }
+    func notify(_ type: NSEvent.EventType, _ button: NSButton, at location: NSPoint) {
+        let event = NSEvent.enterExitEvent(with: type, location: location, modifierFlags: [], timestamp: 1,
+            windowNumber: window.windowNumber, context: nil, eventNumber: 1, trackingNumber: 0, userData: nil)!
+        if type == .mouseEntered { button.mouseEntered(with: event) } else { button.mouseExited(with: event) }
+    }
+    func fill(_ button: NSButton) -> Int {
+        let bitmap = button.bitmapImageRepForCachingDisplay(in: button.bounds)!
+        button.cacheDisplay(in: button.bounds, to: bitmap)
+        let color = bitmap.colorAt(x: 5, y: bitmap.pixelsHigh / 2)!.usingColorSpace(.sRGB)!
+        return Int((255 * color.redComponent).rounded())
+    }
+
+    // Layout can queue enters for both controls before the editor reaches its
+    // final frame. Neither tracking callback describes the current pointer.
+    let margin = root.convert(NSPoint(x: 2, y: 2), to: nil)
+    window.pointer = margin
+    for button in [record, cancel] { notify(.mouseEntered, button, at: center(button)) }
+    precondition(fill(record) == 255 && fill(cancel) == 255, "\(editor.title) highlighted buttons under a stale tracking event")
+    for (button, other) in [(record, cancel), (cancel, record)] {
+        window.pointer = center(button)
+        notify(.mouseEntered, button, at: window.pointer)
+        notify(.mouseEntered, other, at: center(other))
+        precondition(fill(button) < 255 && fill(other) == 255, "Only the button under the pointer should be highlighted")
+        window.pointer = margin
+        notify(.mouseExited, button, at: margin)
+        precondition(fill(button) == 255, "Leaving the button should restore its idle fill")
+    }
+}
+
 _ = NSApplication.shared
 let passwordFixture = NativePasswordField()
 let fourByteScalar = "🔐"
@@ -256,6 +307,8 @@ do {
                      "Focusing an empty input must paint its border before the first keystroke")
         precondition(window.makeFirstResponder(nil) && input.superview?.layer?.borderColor == NativeTheme.stroke.cgColor)
         precondition(!window.isVisible && !window.isKeyWindow)
+        draft.fitContent(in: .init(width: 800, height: 900))
+        verifyDraftButtonHover(in: window)
         draft.close()
     }
 }
