@@ -168,9 +168,9 @@ static bool readWindowGuestViewport(pid_t pid, CGWindowID expected, AXUIElementR
             return false;
         }
     }
-    // A fullscreen session may expose only its native AXWindow. Never treat
-    // a window containing other controls as an otherwise empty remote canvas.
-    if (CGRectIsNull(viewport) && fullscreen && children.count == 0) viewport = result->window;
+    // A fullscreen canvas can have no scroll area. Hidden children and the
+    // retracted native title above do not cover it; visible controls do.
+    if (CGRectIsNull(viewport) && fullscreen && CGRectIsNull(chrome)) viewport = result->window;
     if (!validRect(viewport) || !CGRectContainsRect(result->window, viewport) ||
         (!CGRectIsNull(chrome) && CGRectGetMaxY(chrome) > CGRectGetMinY(viewport)))
         return false;
