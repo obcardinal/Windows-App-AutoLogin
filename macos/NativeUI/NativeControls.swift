@@ -474,6 +474,7 @@ class NativeClickButton: NSButton {
 
     private var style: NativeButtonStyle?
     private var styleTracking: NSTrackingArea?
+    private weak var styleWindow: NSWindow?
     // The diagnostics toolbar can wrap a caption within the space left on its
     // current row. Keep the action's original title for accessibility.
     var titleRows: [String] = [] { didSet { if titleRows != oldValue { needsDisplay = true } } }
@@ -488,6 +489,7 @@ class NativeClickButton: NSButton {
                 .mouseEnteredAndExited], owner: self, userInfo: nil)
             addTrackingArea(area)
             styleTracking = area
+            observeStyleWindow()
         }
         invalidateIntrinsicContentSize()
         needsDisplay = true
@@ -497,6 +499,31 @@ class NativeClickButton: NSButton {
     override var intrinsicContentSize: NSSize {
         guard style != nil else { return super.intrinsicContentSize }
         return .init(width: NativeTheme.layoutWidth(title, size: font!.pointSize) + 24, height: 28)
+    }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        observeStyleWindow()
+    }
+
+    private func observeStyleWindow() {
+        guard style != nil, styleWindow !== window else { return }
+        let center = NotificationCenter.default
+        for name in [NSWindow.didResignKeyNotification, NSWindow.didBecomeKeyNotification] {
+            if let styleWindow { center.removeObserver(self, name: name, object: styleWindow) }
+            if let window { center.addObserver(self, selector: #selector(styleWindowKeyChanged), name: name, object: window) }
+        }
+        styleWindow = window
+        needsDisplay = true
+    }
+
+    @objc private func styleWindowKeyChanged(_ notification: Notification) {
+        // A stationary pointer can remain over the button throughout a window switch.
+        if notification.name == NSWindow.didResignKeyNotification {
+            click = NativePointerClick()
+            if isHighlighted { highlight(false) }
+        }
+        needsDisplay = true
     }
 
     private var pointerIsOverButton: Bool {

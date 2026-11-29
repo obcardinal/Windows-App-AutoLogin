@@ -190,8 +190,9 @@ private func hostAccountTable(_ table: AccountsController) -> NSWindow {
 private func verifyDraftButtonHover(in editor: NSWindow) {
     final class PointerWindow: NSWindow {
         var pointer = NSPoint.zero
+        var fixtureKey = true
         override var mouseLocationOutsideOfEventStream: NSPoint { pointer }
-        override var isKeyWindow: Bool { true }
+        override var isKeyWindow: Bool { fixtureKey }
     }
     let root = editor.contentView!
     let window = PointerWindow(contentRect: root.bounds, styleMask: [.titled], backing: .buffered, defer: false)
@@ -232,6 +233,31 @@ private func verifyDraftButtonHover(in editor: NSWindow) {
         notify(.mouseEntered, button, at: window.pointer)
         notify(.mouseEntered, other, at: center(other))
         precondition(fill(button) < 255 && fill(other) == 255, "Only the button under the pointer should be highlighted")
+        // An ordered-out view can stay dirty. Observe a fresh redraw request on
+        // the real button before sampling its fill (cacheDisplay forces a draw).
+        var redrawRequested = false
+        let redraw = button.observe(\.needsDisplay, options: .new) { _, change in
+            if change.newValue == true { redrawRequested = true }
+        }
+        for key in [false, true] {
+            window.fixtureKey = key
+            let change = key ? NSWindow.didBecomeKeyNotification : NSWindow.didResignKeyNotification
+            redrawRequested = false
+            NotificationCenter.default.post(name: change, object: window)
+            precondition(redrawRequested, "\(editor.title) did not invalidate \(button.title) when window key status changed to \(key)")
+            precondition((fill(button) < 255) == key && fill(other) == 255,
+                         "Only a key window should show hover under the stationary pointer")
+        }
+        redraw.invalidate()
+        let down = NSEvent.mouseEvent(with: .leftMouseDown, location: window.pointer, modifierFlags: [],
+            timestamp: 2, windowNumber: window.windowNumber, context: nil, eventNumber: 2, clickCount: 1, pressure: 1)!
+        button.mouseDown(with: down)
+        precondition(button.isHighlighted)
+        window.fixtureKey = false
+        NotificationCenter.default.post(name: NSWindow.didResignKeyNotification, object: window)
+        precondition(!button.isHighlighted && fill(button) == 255, "Losing focus should clear a held press")
+        window.fixtureKey = true
+        NotificationCenter.default.post(name: NSWindow.didBecomeKeyNotification, object: window)
         window.pointer = margin
         notify(.mouseExited, button, at: margin)
         precondition(fill(button) == 255, "Leaving the button should restore its idle fill")
