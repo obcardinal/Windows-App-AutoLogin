@@ -49,7 +49,7 @@ When a new remote desktop connects, AutoLogin closes the Windows App device list
 
 Choose a desktop under **Connection → VM device**. AutoLogin fills in **Remote PC** from the saved device or reads it from the open VM automatically. It also checks when you open an account that has a selected VM but no address. If the desktop is disconnected, connect it in Windows App and select it again. Reconnect uses this address to distinguish between accounts. With one account, the address is optional.
 
-**Reconnect when locked** is on by default for linked desktops on macOS 14+. While the VM window is in focus, AutoLogin uses **Screen Recording** to check for the English Windows password screen, even if you step away. It processes the image in memory on your Mac and discards it. If it recognizes the password screen, it reconnects. Password entry takes place in Windows App's verified credential prompt.
+**Reconnect when locked** is on by default for linked desktops on macOS 14+. While the VM window is in focus, AutoLogin uses **Screen Recording** to check for the English Windows password screen, even if you step away. Reconnect requires both the sign-in form and the Accessibility and Power icons in the lower-right corner of the Windows desktop. AutoLogin processes the image in memory on your Mac and discards it. Password entry takes place in Windows App's verified credential prompt.
 
 While at least one active linked account uses this option, AutoLogin restores missing recognition models in the background, even when no desktop is open.
 

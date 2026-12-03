@@ -44,6 +44,8 @@ fn main() {
         build_swift_ui();
         let bridge = "src/macos_lock_screen_capture.m";
         println!("cargo:rerun-if-changed={bridge}");
+        println!("cargo:rerun-if-changed=src/macos_lock_controls.h");
+        println!("cargo:rerun-if-changed=src/macos_lock_controls.m");
         println!("cargo:rerun-if-changed=src/macos_masked_field.h");
         println!("cargo:rerun-if-changed=src/macos_masked_field.m");
         println!("cargo:rerun-if-changed=src/macos_guest_viewport.h");
@@ -54,6 +56,7 @@ fn main() {
         let mut native = cc::Build::new();
         native
             .file(bridge)
+            .file("src/macos_lock_controls.m")
             .file("src/macos_masked_field.m")
             .file("src/macos_guest_viewport.m")
             .file("src/macos_model_cache_watch.m")

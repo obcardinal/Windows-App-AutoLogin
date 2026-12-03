@@ -4,6 +4,7 @@
 #import <ScreenCaptureKit/ScreenCaptureKit.h>
 #import <Vision/Vision.h>
 #include "macos_guest_viewport.h"
+#include "macos_lock_controls.h"
 #include "macos_masked_field.h"
 
 #import <ApplicationServices/ApplicationServices.h>
@@ -770,6 +771,9 @@ static bool recognizeFrame(CGImageRef source, WaalTextVisitor visitor, void *con
         if (scale >= .95) scale = 1.0;
     }
     double ew = field.size.width * w, eh = field.size.height * h;
+    // A picture of the credential form can pass the local field checks.
+    // Require the independent Windows controls at the edge of this guest frame.
+    if (!waal_has_lock_controls(source, ew)) return true;
     CGRect name = CGRectMake(CGRectGetMidX(field) * w - 0.8 * ew,
                              (1.0 - CGRectGetMidY(field)) * h - 3.1 * eh,
                              1.6 * ew, 2.45 * eh);

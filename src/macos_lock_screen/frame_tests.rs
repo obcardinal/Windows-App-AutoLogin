@@ -77,6 +77,60 @@ struct GuestCaptions<'a> {
     tile_caption: Option<&'a str>,
     qualified_user: Option<&'a str>,
     editor_position: Option<(usize, usize)>,
+    system_controls: SystemControls,
+    masked: bool,
+    corner_wallpaper: Option<&'a str>,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+enum SystemControls {
+    #[default]
+    Both,
+    Neither,
+    AccessibilityOnly,
+    PowerOnly,
+    Circles,
+    CircleAndPower,
+    AccessibilityAndCircle,
+    Swapped,
+    UpperRight,
+}
+
+impl SystemControls {
+    fn svg(self, width: usize, height: usize, scale: f64) -> String {
+        // Independent drawings of the outlined accessibility figure and the
+        // open-ring power button. Both keep Windows' guest DPI on window resize.
+        const ACCESSIBILITY: &str = r#"<circle cy="-5.7" r="2.05"/>
+            <path d="M-1.6 -3.4 L-5.3 -5.0 Q-6.5 -5.7 -7 -4.5 Q-7.5 -3.5 -6 -2.7
+                     L-2.6 -1.1 V1.4 L-4.5 6.1 Q-5.0 7.5 -3.8 7.9 Q-2.7 8.3 -2 6.9
+                     L0 2.8 L2 6.9 Q2.7 8.3 3.8 7.9 Q5.0 7.5 4.5 6.1 L2.6 1.4 V-1.1
+                     L6 -2.7 Q7.5 -3.5 7 -4.5 Q6.5 -5.7 5.3 -5.0 L1.6 -3.4 Z"/>"#;
+        const POWER: &str = r#"<path d="M0 -7.9 V-1.1 M-3.8 -5.6 A7.45 7.45 0 1 0 3.8 -5.6"/>"#;
+        const CIRCLE: &str = r#"<circle r="7.5"/>"#;
+
+        let (left, right) = match self {
+            Self::Both | Self::UpperRight => (ACCESSIBILITY, POWER),
+            Self::Neither => return String::new(),
+            Self::AccessibilityOnly => (ACCESSIBILITY, ""),
+            Self::PowerOnly => ("", POWER),
+            Self::Circles => (CIRCLE, CIRCLE),
+            Self::CircleAndPower => (CIRCLE, POWER),
+            Self::AccessibilityAndCircle => (ACCESSIBILITY, CIRCLE),
+            Self::Swapped => (POWER, ACCESSIBILITY),
+        };
+        let x = width as f64 - 94. * scale;
+        let y = if matches!(self, Self::UpperRight) {
+            42. * scale
+        } else {
+            height as f64 - 42. * scale
+        };
+        format!(
+            r##"<g transform="translate({x} {y}) scale({scale})" fill="none" stroke="#f6f6f6"
+                 stroke-width="1.1" stroke-linecap="round" stroke-linejoin="round">
+                 {left}<g transform="translate(49 0)">{right}</g>
+               </g>"##
+        )
+    }
 }
 
 fn read_editor(
@@ -143,6 +197,20 @@ fn read_editor(
             ),
         )
     };
+    let input = if captions.masked {
+        // A masked Windows field shows password dots and its reveal button.
+        String::from(
+            r##"<g fill="#e5e6e8">
+            <circle cx="-137" cy="18" r="3.1"/><circle cx="-128" cy="18" r="3.1"/>
+            <circle cx="-119" cy="18" r="3.1"/>
+            <ellipse cx="99.5" cy="18" rx="6.3" ry="3.9" fill="none" stroke="#e5e6e8" stroke-width="1.3"/>
+            <circle cx="99.5" cy="18" r="1.35"/></g>"##,
+        )
+    } else {
+        format!(r#"<text x="-138" y="23" font-size="{password_size}">{placeholder}</text>"#)
+    };
+    let system_controls = captions.system_controls.svg(width, height, scale);
+    let corner_wallpaper = captions.corner_wallpaper.unwrap_or_default();
     let svg = format!(
         r##"<svg xmlns="http://www.w3.org/2000/svg" width="{width}" height="{height}">
           <rect width="100%" height="100%" fill="#263452"/>
@@ -154,11 +222,13 @@ fn read_editor(
               {account}
               <rect x="-150" y="0" width="300" height="35" fill="#181d32"/>
               <rect x="-150" y="33" width="300" height="2" fill="{underline}"/>
-              <text x="-138" y="23" font-size="{password_size}">{placeholder}</text>
+              {input}
               <path d="M 126 18 H 138 M 132 12 L 138 18 L 132 24" fill="none"
                     stroke="#e5e6e8" stroke-width="2"/>
             </g>
           </g>
+          {corner_wallpaper}
+          {system_controls}
         </svg>"##
     );
 
@@ -407,15 +477,19 @@ fn a_single_name_can_move_with_its_measured_password_editor() {
     }
 
     // Same off-center text positions as the neutral editor, without its outline.
-    let text_only = r##"<svg xmlns="http://www.w3.org/2000/svg" width="900" height="1440">
+    let icons = SystemControls::Both.svg(900, 1440, 1.);
+    let text_only = format!(
+        r##"<svg xmlns="http://www.w3.org/2000/svg" width="900" height="1440">
       <rect width="100%" height="100%" fill="#263452"/>
       <g transform="translate(640 1000)" font-family="Helvetica" fill="#eee">
         <text y="-40" text-anchor="middle" font-size="36">Example Person</text>
         <text x="-138" y="23" font-size="15">Password</text>
       </g>
-    </svg>"##;
+      {icons}
+    </svg>"##
+    );
     assert_eq!(
-        read_svg(text_only, 900, 1440, &[]),
+        read_svg(&text_only, 900, 1440, &[]),
         LockScreenObservation::Other
     );
 }
@@ -447,6 +521,134 @@ fn relocated_directory_form_still_rejects_other_accounts_and_sign_in_methods() {
             ),
             LockScreenObservation::Other,
             "login={login:?}, placeholder={placeholder:?}, action={action:?}"
+        );
+    }
+}
+
+#[test]
+fn accessibility_and_power_controls_alone_do_not_identify_a_locked_account() {
+    // A guest can draw both bottom-right icons without presenting a sign-in form.
+    let icons = SystemControls::Both.svg(1366, 768, 1.);
+    let svg = format!(
+        r##"<svg xmlns="http://www.w3.org/2000/svg" width="1366" height="768">
+      <rect width="100%" height="100%" fill="#263452"/>
+      {icons}
+    </svg>"##
+    );
+    assert_eq!(
+        read_svg(&svg, 1366, 768, &["rowan.lee@example.test"]),
+        LockScreenObservation::Other
+    );
+}
+
+#[test]
+fn directory_password_form_requires_the_windows_system_controls() {
+    use LockScreenObservation::{AccountPassword, Other};
+    use SystemControls::*;
+    for (controls, expected) in [
+        (Both, AccountPassword(0)),
+        (Neither, Other),
+        (AccessibilityOnly, Other),
+        (PowerOnly, Other),
+        (Circles, Other),
+        (CircleAndPower, Other),
+        (AccessibilityAndCircle, Other),
+        (Swapped, Other),
+        (UpperRight, Other),
+    ] {
+        assert_eq!(
+            read_editor(
+                (1366, 768),
+                300,
+                "Password",
+                "#3173d0",
+                GuestCaptions {
+                    qualified_user: Some(r"LAB\rowan.lee@example.test"),
+                    system_controls: controls,
+                    ..Default::default()
+                },
+                &["rowan.lee@example.test"],
+            ),
+            expected,
+            "system controls: {controls:?}"
+        );
+    }
+}
+
+#[test]
+fn speckled_wallpaper_does_not_substitute_for_the_windows_controls() {
+    use std::fmt::Write;
+    // At 200% Windows DPI this patch covers both control locations. Use a
+    // fixed seed so every frame has exactly the same bright one-pixel flecks.
+    let (width, height) = (2560, 1440);
+    let mut dots = String::new();
+    let mut seed = 42u32;
+    for y in 0..160 {
+        for x in 0..280 {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            if (seed >> 16) % 100 < 11 {
+                write!(dots, "M{x} {y}h1v1h-1z").unwrap();
+            }
+        }
+    }
+    let corner = format!(
+        r##"<g transform="translate({} {})"><rect width="280" height="160" fill="#353535"/>
+          <path fill="#e6e6e6" d="{dots}"/></g>"##,
+        width - 280,
+        height - 160
+    );
+    for (controls, expected) in [
+        (
+            SystemControls::Both,
+            LockScreenObservation::AccountPassword(0),
+        ),
+        (SystemControls::Neither, LockScreenObservation::Other),
+    ] {
+        assert_eq!(
+            read_editor(
+                (width, height),
+                600,
+                "Password",
+                "#3173d0",
+                GuestCaptions {
+                    qualified_user: Some(r"LAB\rowan.lee@example.test"),
+                    system_controls: controls,
+                    corner_wallpaper: Some(&corner),
+                    ..Default::default()
+                },
+                &["rowan.lee@example.test"],
+            ),
+            expected,
+            "speckled wallpaper with {controls:?}"
+        );
+    }
+}
+
+#[test]
+fn classic_password_and_masked_forms_require_the_same_system_controls() {
+    use LockScreenObservation::{Other, Password};
+    use SystemControls::{Both, Neither};
+    for (underline, masked, controls, expected) in [
+        ("#3173d0", false, Neither, Other),
+        ("#767676", false, Neither, Other),
+        ("#3173d0", true, Both, Password),
+        ("#3173d0", true, Neither, Other),
+    ] {
+        assert_eq!(
+            read_editor(
+                (1920, 1080),
+                450,
+                "Password",
+                underline,
+                GuestCaptions {
+                    masked,
+                    system_controls: controls,
+                    ..Default::default()
+                },
+                &[],
+            ),
+            expected,
+            "underline={underline}, masked={masked}, controls={controls:?}"
         );
     }
 }
