@@ -159,10 +159,11 @@ static bool maskDots(Frame frame, int left, int width, int mid, int height) {
     return count > 0;
 }
 
+enum { minEditorWidth = 90 };
+
 static WaalFieldKind editor(Frame frame, int left, int right, int y, CGRect *result) {
     int w = right - left + 1;
-    if (w < 90 || w > frame.width * .85 ||
-        abs((left + right) / 2 - frame.width / 2) > frame.width * .10) return WaalFieldNone;
+    if (w < minEditorWidth || w > frame.width * .85) return WaalFieldNone;
     // The stock Windows control is roughly 280 × 34 logical pixels at each DPI.
     int h = (int)lround(w * .118), top = y - h, mid = y - (int)lround(h * .48);
     if (top < 0) return WaalFieldNone;
@@ -202,19 +203,16 @@ typedef struct {
 } Match;
 
 static void scanRows(Frame frame, int firstY, int sourceTop, Match *match) {
-    // Every eligible underline intersects this band because its midpoint
-    // must be within 10% of the window center. Measure each full run.
-    int firstX = (int)(frame.width * .40) - 1, lastX = (int)(frame.width * .60) + 1;
+    // Every continuous underline of the minimum width contains a sample.
+    // Measure both ends at native resolution, wherever the guest drew it.
     for (int y = firstY; y < frame.height; y++) {
-        for (int x = firstX; x <= lastX;) {
-            if (!hasUnderline(frame, x, y)) { x++; continue; }
-            int left = x++;
-            if (left == firstX) {
-                while (left > 0 && hasUnderline(frame, left - 1, y)) left--;
-            }
-            while (x < frame.width && hasUnderline(frame, x, y)) x++;
+        for (int x = minEditorWidth - 1; x < frame.width; x += minEditorWidth) {
+            if (!hasUnderline(frame, x, y)) continue;
+            int left = x;
+            while (left > 0 && hasUnderline(frame, left - 1, y)) left--;
+            while (x + 1 < frame.width && hasUnderline(frame, x + 1, y)) x++;
             CGRect box;
-            WaalFieldKind kind = editor(frame, left, x - 1, y, &box);
+            WaalFieldKind kind = editor(frame, left, x, y, &box);
             if (kind == WaalFieldNone) continue;
             box.origin.y += sourceTop;
             int sourceY = sourceTop + y;
@@ -248,11 +246,12 @@ WaalFieldKind waal_password_field(CGImageRef image, CGRect *normalizedField) {
     if (!space) return WaalFieldUnavailable;
     // Scan the original pixel grid. Limit temporary storage by drawing strips
     // with enough preceding rows for the tallest eligible editor at a boundary.
-    int end = (int)ceil(h * .91), lookback = (int)ceil(w * .85 * .118);
+    int lookback = (int)ceil(w * .85 * .118);
     int step = (4 * 1024 * 1024) / w;
     Match match = {0};
-    for (int start = (int)(h * .24); start < end; start += step) {
-        int top = (int)fmax(0, start - lookback), bottom = (int)fmin(end, start + step);
+    // hasUnderline inspects up to five preceding rows.
+    for (int start = 5; start < h; start += step) {
+        int top = (int)fmax(0, start - lookback), bottom = (int)fmin(h, start + step);
         CGImageRef strip = CGImageCreateWithImageInRect(image, CGRectMake(0, top, w, bottom - top));
         CGContextRef bitmap = strip ? CGBitmapContextCreate(NULL, w, bottom - top, 8,
             (size_t)w * sizeof(Pixel), space, kCGImageAlphaNoneSkipLast | kCGBitmapByteOrder32Big) : NULL;
@@ -337,10 +336,10 @@ CGRect waal_neutral_password_field(CGImageRef image, CGRect verifiedPassword) {
     double textX = verifiedPassword.origin.x * w, textW = verifiedPassword.size.width * w;
     double mid = (1.0 - CGRectGetMidY(verifiedPassword)) * h, textH = verifiedPassword.size.height * h;
     if (textH < 5 || textH > 128 || textW < 3 * textH || textW > 10 * textH) return CGRectNull;
-    int y0 = (int)floor(mid - 2.4 * textH) - 1, y1 = (int)ceil(mid + 2.4 * textH) + 1;
-    int firstLeft = (int)floor(textX - .29 * textW), lastRight = (int)ceil(textX + 6.1 * textW);
-    if (y0 < 0 || y1 >= (int)h || firstLeft < 1) return CGRectNull;
-    lastRight = (int)fmin(lastRight, w - 1);
+    int y0 = (int)fmax(0, floor(mid - 2.4 * textH) - 1);
+    int y1 = (int)fmin(h - 1, ceil(mid + 2.4 * textH) + 1);
+    int firstLeft = (int)fmax(1, floor(textX - .29 * textW));
+    int lastRight = (int)fmin(w - 1, ceil(textX + 6.1 * textW));
     CGImageRef strip = CGImageCreateWithImageInRect(image, CGRectMake(0, y0, w, y1 - y0 + 1));
     CGColorSpaceRef space = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
     CGContextRef ctx = strip && space ? CGBitmapContextCreate(NULL, w, y1 - y0 + 1, 8,
@@ -373,8 +372,8 @@ CGRect waal_neutral_password_field(CGImageRef image, CGRect verifiedPassword) {
                         (int)(mid - .65 * textH), (int)(mid + .65 * textH), span)) right = side;
             }
             double width = right - left, height = bottom - top;
-            if (left && right && width >= 90 && width <= w * .85 && height >= .095 * width &&
-                height <= .15 * width && fabs((left + right) * .5 / w - .5) <= .08 &&
+            if (left && right && width >= minEditorWidth && width <= w * .85 && height >= .095 * width &&
+                height <= .15 * width &&
                 continuousEdge(frame, false, top, left + inset, right - inset, 1) &&
                 continuousEdge(frame, false, bottom, left + inset, right - inset, 1)) {
                 result = CGRectMake(left / (double)w, 1.0 - (y0 + bottom) / (double)h,

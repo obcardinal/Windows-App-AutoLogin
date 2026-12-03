@@ -87,7 +87,25 @@ impl Fixture {
         arrow: bool,
         focus: bool,
     ) {
-        let left = (self.width - size) / 2;
+        self.editor_at(
+            ((self.width - size) / 2, top),
+            size,
+            dots,
+            eye,
+            arrow,
+            focus,
+        );
+    }
+
+    fn editor_at(
+        &mut self,
+        (left, top): (usize, usize),
+        size: usize,
+        dots: usize,
+        eye: bool,
+        arrow: bool,
+        focus: bool,
+    ) {
         let height = (size as f64 * 0.118).round() as usize;
         for y in 0..height {
             for x in 0..size {
@@ -211,6 +229,24 @@ fn rejects_multiple_editors_including_mixed_masked_and_empty() {
 }
 
 #[test]
+fn finds_displaced_editors_and_rejects_two_on_the_same_row() {
+    let (width, height, size) = (1024, 768, 298);
+    for (x, y) in [(7, 18), (713, 729)] {
+        let mut frame = Fixture::new(width, height);
+        frame.editor_at((x, y), size, 0, false, true, true);
+        let (kind, field) = frame.detect();
+        assert_eq!(kind, FieldKind::PlaceholderCandidate);
+        assert!((field.x * width as f64 - x as f64).abs() <= 1.);
+        assert!(((1. - field.y - field.h) * height as f64 - y as f64).abs() <= 2.);
+    }
+    let mut frame = Fixture::new(width, height);
+    for left in [7, 713] {
+        frame.editor_at((left, 18), size, 0, false, true, true);
+    }
+    assert_eq!(frame.detect().0, FieldKind::Ambiguous);
+}
+
+#[test]
 fn hollow_text_glyph_is_not_a_mask_dot() {
     let mut frame = Fixture::new(1024, 768);
     frame.editor(370, 400, 1, true, true, true);
@@ -259,9 +295,9 @@ fn detects_fixed_size_native_controls_on_a_wide_display() {
 #[test]
 fn rejects_multiple_editors_on_different_scan_strips() {
     let mut frame = Fixture::new(5120, 1440);
-    frame.editor(850, 298, 0, false, true, true);
+    frame.editor(100, 298, 0, false, true, true);
     // The second editor straddles the boundary between two strips.
-    frame.editor(1155, 298, 5, true, true, true);
+    frame.editor(800, 298, 5, true, true, true);
     assert_eq!(frame.detect().0, FieldKind::Ambiguous);
 }
 
@@ -489,10 +525,12 @@ fn keeps_full_frames_at_native_scale_and_proportionally_fits_oversized_portrait_
 #[test]
 fn measures_shifted_unfocused_editor_only_when_all_four_sides_enclose_the_word() {
     let (w, h) = (1280, 960);
-    let (left, right, top, bottom) = (430, 970, 564, 636);
+    // The full outline is visible even though the word-relative search bounds
+    // extend past the left and bottom edges of the guest.
+    let (left, right, top, bottom) = (10, 550, 876, 948);
     let password = Box2d {
-        x: 448. / w as f64,
-        y: 1. - 612. / h as f64,
+        x: (left + 18) as f64 / w as f64,
+        y: 1. - (top + 48) as f64 / h as f64,
         w: 116. / w as f64,
         h: 24. / h as f64,
     };
