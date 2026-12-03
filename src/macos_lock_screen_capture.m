@@ -491,6 +491,19 @@ static bool visitDetailText(CGImageRef source, CGRect pixels, double scale, int 
     return results && results.count <= limit && visitDetailResults(source, pixels, results, kind, visitor, context);
 }
 
+// Some Windows desktops show the keyboard layout next to Accessibility when
+// Power is hidden. The slot is measured from the Accessibility glyph at guest DPI.
+static bool isEnglishLayoutIndicator(NSArray<VNRecognizedTextObservation *> *rows) {
+    if (rows.count != 1) return false;
+    VNRecognizedTextObservation *row = rows.firstObject;
+    VNRecognizedText *word = [row topCandidates:1].firstObject;
+    CGRect box = row.boundingBox;
+    return word.confidence >= .80 && [word.string isEqualToString:@"ENG"] &&
+           fabs(CGRectGetMidX(box) - .5) <= .20 && fabs(CGRectGetMidY(box) - .5) <= .22 &&
+           box.size.width >= .35 && box.size.width <= .90 &&
+           box.size.height >= .26 && box.size.height <= .88;
+}
+
 static NSUInteger lowerCaptionIndex(NSArray<VNRecognizedTextObservation *> *rows) {
     return CGRectGetMidY(rows[0].boundingBox) < CGRectGetMidY(rows[1].boundingBox) ? 0 : 1;
 }
@@ -786,7 +799,18 @@ static bool recognizeFrame(CGImageRef source, WaalTextVisitor visitor, void *con
     double ew = field.size.width * w, eh = field.size.height * h;
     // A picture of the credential form can pass the local field checks.
     // Require the independent Windows controls at the edge of this guest frame.
-    if (!waal_has_lock_controls(source, ew)) return true;
+    CGRect layout = CGRectNull;
+    WaalLockControls controls = waal_find_lock_controls(source, ew, &layout);
+    if (controls == WaalNoLockControls) return true;
+    NSArray *layoutRows = nil;
+    if (controls == WaalLanguageAndAccessibility) {
+        // Keep the short label near its native UI size. Enlarging already
+        // antialiased letters too far can make the leading E look like a T.
+        layout = CGRectIntegral(layout);
+        double layoutScale = fmin(5.0, fmax(1.0, 32.0 / layout.size.height));
+        layoutRows = readDetailText(source, &layout, layoutScale, visionFailed);
+        if (!isEnglishLayoutIndicator(layoutRows)) return true;
+    }
     CGRect name = CGRectMake(CGRectGetMidX(field) * w - 0.8 * ew,
                              (1.0 - CGRectGetMidY(field)) * h - 3.1 * eh,
                              1.6 * ew, 2.45 * eh);
@@ -806,8 +830,12 @@ static bool recognizeFrame(CGImageRef source, WaalTextVisitor visitor, void *con
         CGRect masked = kind == WaalFieldMasked ? CGRectInset(field, -.002, -.002) : CGRectNull;
         if (!overview || !visitOverview((__bridge CGImageRef)overview, masked, visitor, context, visionFailed))
             return false;
-        CGRect layout = CGRectMake(w - 0.38 * ew, h - 1.51 * eh, 0.13 * ew, 0.64 * eh);
-        visitDetailText(source, layout, detailScale, LayoutText, 1, visitor, context, visionFailed);
+        if (layoutRows) {
+            if (!visitDetailResults(source, layout, layoutRows, LayoutText, visitor, context)) return false;
+        } else {
+            CGRect layoutHint = CGRectMake(w - 0.38 * ew, h - 1.51 * eh, 0.13 * ew, 0.64 * eh);
+            visitDetailText(source, layoutHint, detailScale, LayoutText, 1, visitor, context, visionFailed);
+        }
     }
     // The directory form supplies its own identity. Check its controls and
     // Windows account tiles without interpreting captions on the wallpaper.

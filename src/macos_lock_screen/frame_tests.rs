@@ -92,6 +92,13 @@ enum SystemControls {
     Circles,
     CircleAndPower,
     AccessibilityAndCircle,
+    LanguageAndAccessibility,
+    LanguageOnly,
+    LanguageAndCircle,
+    AccessibilityAtRight,
+    UnrelatedTextAndAccessibility,
+    LanguageAboveAccessibility,
+    AccessibilityAndLanguage,
     Swapped,
     UpperRight,
 }
@@ -107,6 +114,8 @@ impl SystemControls {
                      L6 -2.7 Q7.5 -3.5 7 -4.5 Q6.5 -5.7 5.3 -5.0 L1.6 -3.4 Z"/>"#;
         const POWER: &str = r#"<path d="M0 -7.9 V-1.1 M-3.8 -5.6 A7.45 7.45 0 1 0 3.8 -5.6"/>"#;
         const CIRCLE: &str = r#"<circle r="7.5"/>"#;
+        const LANGUAGE: &str = r##"<text y="4.3" text-anchor="middle" font-family="Helvetica"
+            font-size="12" font-weight="600" fill="#f6f6f6" stroke="none">ENG</text>"##;
 
         let (left, right) = match self {
             Self::Both | Self::UpperRight => (ACCESSIBILITY, POWER),
@@ -116,7 +125,24 @@ impl SystemControls {
             Self::Circles => (CIRCLE, CIRCLE),
             Self::CircleAndPower => (CIRCLE, POWER),
             Self::AccessibilityAndCircle => (ACCESSIBILITY, CIRCLE),
+            Self::LanguageAndAccessibility | Self::LanguageAboveAccessibility => {
+                (LANGUAGE, ACCESSIBILITY)
+            }
+            Self::LanguageOnly => (LANGUAGE, ""),
+            Self::AccessibilityAtRight => ("", ACCESSIBILITY),
+            Self::UnrelatedTextAndAccessibility => (
+                r##"<text y="4.3" text-anchor="middle" font-family="Helvetica" font-size="12"
+                           fill="#f6f6f6" stroke="none">YES</text>"##,
+                ACCESSIBILITY,
+            ),
+            Self::LanguageAndCircle => (LANGUAGE, CIRCLE),
+            Self::AccessibilityAndLanguage => (ACCESSIBILITY, LANGUAGE),
             Self::Swapped => (POWER, ACCESSIBILITY),
+        };
+        let left_y = if matches!(self, Self::LanguageAboveAccessibility) {
+            -22
+        } else {
+            0
         };
         let x = width as f64 - 94. * scale;
         let y = if matches!(self, Self::UpperRight) {
@@ -127,7 +153,7 @@ impl SystemControls {
         format!(
             r##"<g transform="translate({x} {y}) scale({scale})" fill="none" stroke="#f6f6f6"
                  stroke-width="1.1" stroke-linecap="round" stroke-linejoin="round">
-                 {left}<g transform="translate(49 0)">{right}</g>
+                 <g transform="translate(0 {left_y})">{left}</g><g transform="translate(49 0)">{right}</g>
                </g>"##
         )
     }
@@ -571,6 +597,55 @@ fn directory_password_form_requires_the_windows_system_controls() {
             ),
             expected,
             "system controls: {controls:?}"
+        );
+    }
+}
+
+#[test]
+fn language_and_accessibility_identify_the_corner_when_power_is_hidden() {
+    use LockScreenObservation::{Other, Password};
+    use SystemControls::*;
+    let read = |size, editor, controls, placeholder, tile| {
+        read_editor(
+            size,
+            editor,
+            placeholder,
+            "#3173d0",
+            GuestCaptions {
+                system_controls: controls,
+                tile_caption: Some(tile),
+                ..Default::default()
+            },
+            &[],
+        )
+    };
+    for (width, height, editor) in [(3600, 2260, 585), (1366, 768, 300), (900, 1440, 300)] {
+        assert_eq!(
+            read(
+                (width, height),
+                editor,
+                LanguageAndAccessibility,
+                "Password",
+                "Work account"
+            ),
+            Password,
+            "{width}×{height}, {editor}px editor"
+        );
+    }
+    for (controls, placeholder, tile) in [
+        (LanguageOnly, "Password", "Work account"),
+        (LanguageAndCircle, "Password", "Work account"),
+        (LanguageAboveAccessibility, "Password", "Work account"),
+        (AccessibilityAndLanguage, "Password", "Work account"),
+        (AccessibilityAtRight, "Password", "Work account"),
+        (UnrelatedTextAndAccessibility, "Password", "Work account"),
+        (LanguageAndAccessibility, "PIN", "Work account"),
+        (LanguageAndAccessibility, "Password", "Other user"),
+    ] {
+        assert_eq!(
+            read((1366, 768), 300, controls, placeholder, tile),
+            Other,
+            "{controls:?}, {placeholder:?}, {tile:?}"
         );
     }
 }

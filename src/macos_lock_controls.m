@@ -1,5 +1,6 @@
 #include "macos_lock_controls.h"
 #include <math.h>
+#include <stdbool.h>
 #include <stdint.h>
 #include <stdlib.h>
 
@@ -183,7 +184,7 @@ static bool person(const Corner *corner, int x, int y, double scale) {
            resembles(corner, x, y, scale, personReference, false);
 }
 
-static bool hasControlPair(Corner *corner, const Pixel *pixels, double editorWidthPixels) {
+static WaalLockControls findControls(Corner *corner, const Pixel *pixels, double editorWidthPixels, CGRect *languageSlot) {
     uint8_t (*luminance)[width] = corner->luminance;
     for (int y = 0; y < height; y++) {
         for (int x = 0; x < width; x++) {
@@ -211,42 +212,61 @@ static bool hasControlPair(Corner *corner, const Pixel *pixels, double editorWid
     // Below ten native pixels per glyph, a coarse normalized grid can step
     // over the only matching alignment of two resampled strokes.
     int step = editorWidthPixels * 32.0 / 600.0 < 10.0 ? 1 : 2;
+    int smallestSizeError = 32;
     for (int size = 25; size <= 39; size += step) {
         double scale = size / 32.0;
         for (int y = height - 119; y <= height - 35; y += step) {
             for (int x = width - 114; x <= width - 34; x += step) {
+                // Windows can place Accessibility in the final slot, with the
+                // keyboard language one button to its left. Read the label
+                // separately; the accessibility glyph alone is insufficient.
+                // Several sizes can match the same resampled outline; the
+                // one nearest the expected guest DPI best predicts the slot.
+                if (abs(size - 32) < smallestSizeError && person(corner, x, y, scale)) {
+                    smallestSizeError = abs(size - 32);
+                    *languageSlot = CGRectMake(x - 4.3 * size, y - .65 * size,
+                                               2.5 * size, 1.3 * size);
+                }
                 if (!power(corner, x, y, scale)) continue;
                 int left = (int)lround(x - 3.35 * size), right = (int)lround(x - 2.7 * size);
                 for (int px = left; px <= right; px++)
                     for (int py = y - 3; py <= y + 3; py++)
-                        if (person(corner, px, py, scale)) return true;
+                        if (person(corner, px, py, scale)) return WaalAccessibilityAndPower;
             }
         }
     }
-    return false;
+    return CGRectIsNull(*languageSlot) ? WaalNoLockControls : WaalLanguageAndAccessibility;
 }
 
-bool waal_has_lock_controls(CGImageRef image, double editorWidthPixels) {
-    if (!image || !isfinite(editorWidthPixels) || editorWidthPixels < 90) return false;
+WaalLockControls waal_find_lock_controls(CGImageRef image, double editorWidthPixels, CGRect *languageSlot) {
+    if (!languageSlot) return WaalNoLockControls;
+    *languageSlot = CGRectNull;
+    if (!image || !isfinite(editorWidthPixels) || editorWidthPixels < 90) return WaalNoLockControls;
     size_t w = CGImageGetWidth(image), h = CGImageGetHeight(image);
-    if (editorWidthPixels > w) return false;
+    if (editorWidthPixels > w) return WaalNoLockControls;
     double scale = editorWidthPixels / 600.0;
     size_t cw = (size_t)ceil(width * scale), ch = (size_t)ceil(height * scale);
-    if (cw > w || ch > h) return false;
+    if (cw > w || ch > h) return WaalNoLockControls;
     CGImageRef crop = CGImageCreateWithImageInRect(image, CGRectMake(w - cw, h - ch, cw, ch));
-    if (!crop) return false;
+    if (!crop) return WaalNoLockControls;
     CGColorSpaceRef space = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
     CGContextRef ctx = space ? CGBitmapContextCreate(NULL, width, height, 8, width * sizeof(Pixel),
                         space, kCGImageAlphaNoneSkipLast | kCGBitmapByteOrder32Big) : NULL;
     if (space) CGColorSpaceRelease(space);
-    bool result = false;
+    WaalLockControls result = WaalNoLockControls;
     if (ctx) {
         CGContextSetInterpolationQuality(ctx, kCGInterpolationHigh);
         CGContextDrawImage(ctx, CGRectMake(0, 0, width, height), crop);
         const Pixel *pixels = CGBitmapContextGetData(ctx);
         Corner *corner = pixels ? calloc(1, sizeof(Corner)) : NULL;
         if (corner) {
-            result = hasControlPair(corner, pixels, editorWidthPixels);
+            CGRect slot = CGRectNull;
+            result = findControls(corner, pixels, editorWidthPixels, &slot);
+            if (result == WaalLanguageAndAccessibility) {
+                double sx = (double)cw / width, sy = (double)ch / height;
+                *languageSlot = CGRectMake(w - cw + slot.origin.x * sx, h - ch + slot.origin.y * sy,
+                                           slot.size.width * sx, slot.size.height * sy);
+            }
             free(corner);
         }
         CGContextRelease(ctx);

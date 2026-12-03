@@ -2,10 +2,15 @@
 #define WAAL_MACOS_LOCK_CONTROLS_H
 
 #include <CoreGraphics/CoreGraphics.h>
-#include <stdbool.h>
 
-// Check both Windows sign-in controls in the guest viewport. Scale their
-// search area using the password editor's width in guest pixels.
-bool waal_has_lock_controls(CGImageRef image, double editorWidthPixels);
+typedef enum {
+    WaalNoLockControls,
+    WaalAccessibilityAndPower,
+    WaalLanguageAndAccessibility,
+} WaalLockControls;
+
+// For WaalLanguageAndAccessibility the caller must verify the language label
+// in languageSlot. Its coordinates are guest pixels measured from the top left.
+WaalLockControls waal_find_lock_controls(CGImageRef image, double editorWidthPixels, CGRect *languageSlot);
 
 #endif
