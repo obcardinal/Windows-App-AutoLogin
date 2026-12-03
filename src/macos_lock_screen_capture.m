@@ -398,7 +398,7 @@ static bool performTextRequest(VNImageRequestHandler *handler, VNRecognizeTextRe
 }
 
 static CGRect readPasswordPixels(CGImageRef source, CGRect pixels, double scale, WaalTextVisitor veto,
-                                 void *context, float *confidence, bool *visionFailed) {
+                                 void *context, float *confidence, bool *visionFailed, bool *retrySmallWord) {
     size_t w = CGImageGetWidth(source), h = CGImageGetHeight(source);
     CGImageRef detail = copyDetail(source, pixels, scale);
     if (!detail) return CGRectNull;
@@ -418,6 +418,10 @@ static CGRect readPasswordPixels(CGImageRef source, CGRect pixels, double scale,
                         1 - (CGRectGetMaxY(pixels) - box.origin.y * pixels.size.height) / h,
                         box.size.width * pixels.size.width / w, box.size.height * pixels.size.height / h);
         if ([word.string caseInsensitiveCompare:@"Password"] != NSOrderedSame) {
+            if (retrySmallWord && length >= 7 && length <= 9) {
+                NSString *lower = word.string.lowercaseString;
+                *retrySmallWord = [lower hasPrefix:@"pas"] && [lower hasSuffix:@"word"];
+            }
             // The same conflict-only visitor handles accurately read account tiles.
             if (veto) veto(context, CornerText, utf8, length, word.confidence,
                            CGRectGetMidX(normalized), CGRectGetMidY(normalized), normalized.size.width, normalized.size.height);
@@ -438,7 +442,16 @@ static CGRect readPassword(CGImageRef source, CGRect region, float *confidence, 
     pixels = CGRectIntersection(pixels, CGRectMake(0, 0, w, h));
     if (CGRectIsEmpty(pixels)) return CGRectNull;
     // Give Vision a readable raster for small controls on low-resolution sessions.
-    return readPasswordPixels(source, pixels, fmin(4.0, fmax(1.0, 48.0 / pixels.size.height)), NULL, NULL, confidence, visionFailed);
+    double scale = fmin(4.0, fmax(1.0, 48.0 / pixels.size.height));
+    bool retry = false;
+    CGRect word = readPasswordPixels(source, pixels, scale, NULL, NULL, confidence, visionFailed,
+                                     pixels.size.height <= 20 ? &retry : NULL);
+    // At low DPI two thin adjacent strokes can merge or split during scaling.
+    // Re-read the same complete crop once. Both passes require an exact word
+    // for acceptance; a near match only qualifies for another sampling.
+    if (retry && fabs(scale - 10.0 / 3.0) > .001)
+        return readPasswordPixels(source, pixels, 10.0 / 3.0, NULL, NULL, confidence, visionFailed, NULL);
+    return word;
 }
 
 static NSArray<VNRecognizedTextObservation *> *readDetailText(CGImageRef source, CGRect *pixels,
@@ -582,7 +595,7 @@ static CGRect findSmallPassword(CGImageRef source, WaalTextVisitor veto, void *c
     double left = fmax(0.06 * w, 0.50 * w - 1024);
     CGRect pixels = CGRectIntegral(CGRectMake(left, 0.42 * h, 0.51 * w - left, 0.38 * h));
     double scale = fmin(4.0, fmax(1.0, 1536.0 / pixels.size.width));
-    return readPasswordPixels(source, pixels, scale, veto, context, confidence, visionFailed);
+    return readPasswordPixels(source, pixels, scale, veto, context, confidence, visionFailed, NULL);
 }
 
 // A name and a smaller directory login can locate the editor when Fast
@@ -605,7 +618,7 @@ static CGRect passwordBelowCaption(CGImageRef source, CGRect name, CGRect lastRo
     CGRect pixels = CGRectIntersection(CGRectIntegral(CGRectMake(cx - 11 * font, top + .10 * font,
                                              12 * font, 4 * font)), CGRectMake(0, 0, w, h));
     if (CGRectIsEmpty(pixels)) return CGRectNull;
-    return readPasswordPixels(source, pixels, fmin(4.0, fmax(1.0, 36.0 / font)), veto, context, confidence, visionFailed);
+    return readPasswordPixels(source, pixels, fmin(4.0, fmax(1.0, 36.0 / font)), veto, context, confidence, visionFailed, NULL);
 }
 
 typedef struct {

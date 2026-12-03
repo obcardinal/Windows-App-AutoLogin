@@ -693,6 +693,15 @@ fn rejects_a_pin_a_lookalike_and_unrelated_guest_instructions() {
             "placeholder {placeholder:?}, extra text {extra:?}"
         );
     }
+    // At low guest DPI a misspelling can trigger one more OCR pass. Only
+    // the complete word Password can identify this type of editor.
+    for placeholder in ["Pasword", "Pasiword", "PIN"] {
+        assert_eq!(
+            observe_frame(720, 452, 120, placeholder, None, Some("Work account")),
+            LockScreenObservation::Other,
+            "small editor containing {placeholder:?}"
+        );
+    }
 }
 
 #[test]
