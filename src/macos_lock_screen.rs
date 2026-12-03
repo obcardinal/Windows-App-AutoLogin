@@ -319,7 +319,13 @@ fn merge_detail(lines: &mut Vec<Line>, verified: Line) {
                 && dy <= 0.15 * line.height.min(verified.height)
                 && w >= 0.82 * line.width.max(verified.width)
                 && h >= 0.70 * line.height.max(verified.height);
-            same_word || (area >= 0.85 * fast && area >= 0.33 * accurate)
+            // In a scaled guest the overview can read just the last few letters.
+            // Only merge a short mark entirely inside the accurate word's box.
+            let contained_mark = line.label == Label::SmallMark
+                && dx + line.width / 2.0 <= verified.width / 2.0
+                && dy + line.height / 2.0 <= verified.height / 2.0
+                && line.height >= 0.50 * verified.height;
+            same_word || contained_mark || (area >= 0.85 * fast && area >= 0.33 * accurate)
         }
     });
     if let Some(same) = overlaps.next() {
@@ -841,6 +847,38 @@ mod tests {
             lines.extend(unexpected);
             merge_detail(&mut lines, password);
             assert_eq!(classify(&lines), LockScreenObservation::Other);
+        }
+    }
+
+    #[test]
+    fn a_short_ocr_fragment_must_fit_inside_the_verified_password_word() {
+        let [name, password] = form();
+        let suffix = Line {
+            label: Label::SmallMark,
+            width: password.width * 0.34,
+            height: password.height * 0.64,
+            x: password.x + password.width * 0.31,
+            ..password
+        };
+        let result = |fragments: &[Line]| {
+            let mut lines = vec![name];
+            lines.extend_from_slice(fragments);
+            merge_detail(&mut lines, password);
+            classify(&lines)
+        };
+        assert_eq!(result(&[suffix]), LockScreenObservation::Password);
+        for invalid in [
+            vec![Line {
+                x: suffix.x + password.width * 0.08,
+                ..suffix
+            }],
+            vec![Line {
+                label: Label::Conflict,
+                ..suffix
+            }],
+            vec![suffix, suffix],
+        ] {
+            assert_eq!(result(&invalid), LockScreenObservation::Other);
         }
     }
 
