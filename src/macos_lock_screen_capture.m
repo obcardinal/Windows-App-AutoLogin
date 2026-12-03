@@ -14,7 +14,8 @@
 #include <stdint.h>
 
 enum { OverviewText, MaskedField, VerifiedPlaceholder, EditorBounds, CornerText, AccountText, LayoutText,
-       AmbiguousText, PairedAccountText };
+       PairedAccountText = 8, EstimatedEditorBounds };
+enum { MaxOverviewLines = 64 };
 typedef void (*WaalTextVisitor)(void *, int, const char *, size_t, float, double, double, double, double);
 
 void waal_log_reconnect_event(const char *event) {
@@ -439,25 +440,23 @@ static CGRect readPassword(CGImageRef source, CGRect region, float *confidence, 
     return readPasswordPixels(source, pixels, fmin(4.0, fmax(1.0, 48.0 / pixels.size.height)), NULL, NULL, confidence, visionFailed);
 }
 
-static bool visitDetailText(CGImageRef source, CGRect pixels, double scale, int kind, NSUInteger limit,
-                            WaalTextVisitor visitor, void *context, bool *visionFailed) {
-    double w = CGImageGetWidth(source), h = CGImageGetHeight(source);
-    pixels = CGRectIntersection(CGRectIntegral(pixels), CGRectMake(0, 0, w, h));
-    if (CGRectIsEmpty(pixels)) return false;
-    CGImageRef detail = copyDetail(source, pixels, scale);
-    if (!detail) return false;
+static NSArray<VNRecognizedTextObservation *> *readDetailText(CGImageRef source, CGRect *pixels,
+                                                               double scale, bool *visionFailed) {
+    CGRect full = CGRectMake(0, 0, CGImageGetWidth(source), CGImageGetHeight(source));
+    *pixels = CGRectIntersection(CGRectIntegral(*pixels), full);
+    if (CGRectIsEmpty(*pixels)) return nil;
+    CGImageRef detail = copyDetail(source, *pixels, scale);
+    if (!detail) return nil;
     VNImageRequestHandler *handler = [[VNImageRequestHandler alloc] initWithCGImage:detail options:@{}];
     CGImageRelease(detail);
     VNRecognizeTextRequest *request = englishTextRequest(VNRequestTextRecognitionLevelAccurate);
-    if (!performTextRequest(handler, request, visionFailed)) return false;
-    if (request.results.count > limit) {
-        if (kind != AccountText) return false;
-        visitor(context, AmbiguousText, NULL, 0, 1.0, CGRectGetMidX(pixels) / w,
-                1.0 - CGRectGetMidY(pixels) / h, pixels.size.width / w, pixels.size.height / h);
-        return true;
-    }
-    if (kind == AccountText && request.results.count == 2) kind = PairedAccountText;
-    for (VNRecognizedTextObservation *observation in request.results) {
+    return performTextRequest(handler, request, visionFailed) ? request.results : nil;
+}
+
+static bool visitDetailResults(CGImageRef source, CGRect pixels, NSArray<VNRecognizedTextObservation *> *results,
+                               int kind, WaalTextVisitor visitor, void *context) {
+    double w = CGImageGetWidth(source), h = CGImageGetHeight(source);
+    for (VNRecognizedTextObservation *observation in results) {
         VNRecognizedText *candidate = [observation topCandidates:1].firstObject;
         NSString *text = candidate.string;
         const char *utf8 = text.UTF8String;
@@ -472,10 +471,44 @@ static bool visitDetailText(CGImageRef source, CGRect pixels, double scale, int 
     return true;
 }
 
+static bool visitDetailText(CGImageRef source, CGRect pixels, double scale, int kind, NSUInteger limit,
+                            WaalTextVisitor visitor, void *context, bool *visionFailed) {
+    NSArray *results = readDetailText(source, &pixels, scale, visionFailed);
+    return results && results.count <= limit && visitDetailResults(source, pixels, results, kind, visitor, context);
+}
+
+static NSUInteger lowerCaptionIndex(NSArray<VNRecognizedTextObservation *> *rows) {
+    return CGRectGetMidY(rows[0].boundingBox) < CGRectGetMidY(rows[1].boundingBox) ? 0 : 1;
+}
+
+static NSArray *readAccountCaptions(CGImageRef source, CGRect *pixels, double scale, bool *visionFailed) {
+    NSArray<VNRecognizedTextObservation *> *rows = readDetailText(source, pixels, scale, visionFailed);
+    if (rows.count != 2 || scale == 1) return rows;
+    NSUInteger index = lowerCaptionIndex(rows);
+    VNRecognizedTextObservation *login = rows[index];
+    NSString *text = [login topCandidates:1].firstObject.string;
+    NSCharacterSet *spaces = NSCharacterSet.whitespaceCharacterSet;
+    if (![text containsString:@"\\"] || ![text containsString:@"@"] ||
+        [text rangeOfCharacterFromSet:spaces].location == NSNotFound) return rows;
+
+    // Resampling can split a directory login at punctuation. Accept a repair
+    // only when native pixels independently spell the same letters without a
+    // space, in the same row. Rust still requires an exact saved-account match.
+    NSArray<VNRecognizedTextObservation *> *nativeRows = readDetailText(source, pixels, 1, visionFailed);
+    if (nativeRows.count != 2) return rows;
+    VNRecognizedTextObservation *native = nativeRows[lowerCaptionIndex(nativeRows)];
+    NSString *compact = [[text componentsSeparatedByCharactersInSet:spaces] componentsJoinedByString:@""];
+    CGRect old = login.boundingBox, box = native.boundingBox, overlap = CGRectIntersection(old, box);
+    if (![[native topCandidates:1].firstObject.string isEqualToString:compact] || CGRectIsEmpty(overlap) ||
+        overlap.size.width < .8 * fmax(old.size.width, box.size.width) ||
+        overlap.size.height < .6 * fmax(old.size.height, box.size.height)) return rows;
+    return index == 0 ? @[native, rows[1]] : @[rows[0], native];
+}
+
 static VNRecognizeTextRequest *overviewRequest(CGImageRef image, bool *visionFailed) {
     VNImageRequestHandler *handler = [[VNImageRequestHandler alloc] initWithCGImage:image options:@{}];
     VNRecognizeTextRequest *request = englishTextRequest(VNRequestTextRecognitionLevelFast);
-    if (!performTextRequest(handler, request, visionFailed) || request.results.count > 64)
+    if (!performTextRequest(handler, request, visionFailed) || request.results.count > MaxOverviewLines)
         return nil;
     return request;
 }
@@ -493,7 +526,7 @@ static bool visitOverviewText(VNRecognizeTextRequest *request, CGRect core, CGRe
         double x = CGRectGetMidX(pixels), y = CGRectGetMidY(pixels);
         if (x < core.origin.x || x >= CGRectGetMaxX(core) || y < core.origin.y || y >= CGRectGetMaxY(core))
             continue;
-        if (++*count > 64) return false;
+        if (++*count > MaxOverviewLines) return false;
         CGRect box = CGRectMake(pixels.origin.x / size.width, 1.0 - CGRectGetMaxY(pixels) / size.height,
                                 pixels.size.width / size.width, pixels.size.height / size.height);
         if (!CGRectIsNull(masked) && CGRectContainsRect(masked, box)) continue;
@@ -508,14 +541,14 @@ static bool visitOverviewText(VNRecognizeTextRequest *request, CGRect core, CGRe
     return true;
 }
 
-static bool visitOverview(CGImageRef image, VNRecognizeTextRequest *existing, CGRect masked,
+static bool visitOverview(CGImageRef image, CGRect masked,
                           WaalTextVisitor visitor, void *context, bool *visionFailed) {
     size_t w = CGImageGetWidth(image), h = CGImageGetHeight(image);
     CGSize size = CGSizeMake(w, h);
     CGRect full = CGRectMake(0, 0, w, h);
     size_t count = 0;
     if (w <= 4096 && h <= 2400) {
-        VNRecognizeTextRequest *request = existing ?: overviewRequest(image, visionFailed);
+        VNRecognizeTextRequest *request = overviewRequest(image, visionFailed);
         return request && visitOverviewText(request, full, full, size, masked, &count, visitor, context);
     }
     // Fast Vision can omit a fixed-size account name on a whole 8K image.
@@ -551,47 +584,139 @@ static CGRect findSmallPassword(CGImageRef source, WaalTextVisitor veto, void *c
     return readPasswordPixels(source, pixels, scale, veto, context, confidence, visionFailed);
 }
 
-// The unfocused editor can lose both its blue underline and a reliable fast
-// OCR reading of the placeholder. Use the centered account caption to choose
-// a native search region. Its pixel height tracks the guest DPI.
-static CGRect unfocusedPassword(CGImageRef source, VNRecognizeTextRequest *overview,
-                               WaalTextVisitor veto, void *context, double *editorCenter, float *confidence, bool *visionFailed) {
+// A name and a smaller directory login can locate the editor when Fast
+// Vision misses the placeholder. These are only search hints: its outline,
+// exact Password text and the two account rows are verified independently.
+static bool possibleCaptionPair(CGRect name, CGRect login, double w, double h) {
+    double font = name.size.height * h;
+    double rowGap = (CGRectGetMidY(name) - CGRectGetMidY(login)) * h;
+    return font >= 5 && name.size.width * w >= 2 * font && login.size.width * w >= 2 * font &&
+           login.size.height >= .18 * name.size.height && login.size.height <= .95 * name.size.height &&
+           fabs(CGRectGetMidX(name) - CGRectGetMidX(login)) * w <= font &&
+           rowGap >= .55 * font && rowGap <= 2.8 * font;
+}
+
+static CGRect passwordBelowCaption(CGImageRef source, CGRect name, CGRect lastRow, WaalTextVisitor veto,
+                                   void *context, float *confidence, bool *visionFailed) {
     double w = CGImageGetWidth(source), h = CGImageGetHeight(source);
-    CGRect caption = CGRectNull, fastWord = CGRectNull;
-    unsigned centeredCaptions = 0;
-    for (VNRecognizedTextObservation *observation in overview.results) {
-        CGRect box = observation.boundingBox;
-        NSString *word = [observation topCandidates:1].firstObject.string;
-        // Preserve the direct native re-read when fast OCR already locates
-        // Password, including the common single-letter misread of its P.
-        if (word.length == 8 && [[word substringFromIndex:1] caseInsensitiveCompare:@"assword"] == NSOrderedSame) {
-            if (!CGRectIsNull(fastWord)) return CGRectNull;
-            fastWord = CGRectInset(box, -.012, -.009);
-        }
-        double centerTolerance = fmax(.035, fmin(.08, .16 * box.size.width));
-        if (fabs(CGRectGetMidX(box) - 0.5) > centerTolerance || CGRectGetMidY(box) < 0.34 ||
-            CGRectGetMidY(box) > 0.63 || box.size.width < box.size.height * h / w * 2) continue;
-        // The placeholder starts to the left of center. The account caption
-        // spans it; a second centered caption makes the screen ambiguous.
-        if (CGRectGetMinX(box) >= 0.5 || CGRectGetMaxX(box) <= 0.5) continue;
-        centeredCaptions++;
-        caption = box;
-    }
-    *editorCenter = centeredCaptions == 1 ? CGRectGetMidX(caption) : 0.5;
-    if (!CGRectIsNull(fastWord)) {
-        CGRect exact = readPassword(source, fastWord, confidence, visionFailed);
-        if (!CGRectIsEmpty(exact)) return exact;
-    }
-    if (centeredCaptions == 0 && overview.results.count <= 8) return findSmallPassword(source, veto, context, confidence, visionFailed);
-    if (centeredCaptions != 1) return CGRectNull;
-    double font = caption.size.height * h, cx = *editorCenter * w;
-    double top = (1.0 - CGRectGetMinY(caption)) * h;
-    // Enough space for the left-aligned prompt for both compact usernames
-    // and long domain names, without including the centered name above it.
+    double font = name.size.height * h, cx = CGRectGetMidX(name) * w;
+    double top = (1.0 - CGRectGetMinY(lastRow)) * h;
     CGRect pixels = CGRectIntersection(CGRectIntegral(CGRectMake(cx - 11 * font, top + .10 * font,
                                              12 * font, 4 * font)), CGRectMake(0, 0, w, h));
     if (CGRectIsEmpty(pixels)) return CGRectNull;
     return readPasswordPixels(source, pixels, fmin(4.0, fmax(1.0, 36.0 / font)), veto, context, confidence, visionFailed);
+}
+
+typedef struct {
+    CGRect word, outline;
+    float confidence;
+    bool fromPair;
+} NeutralEditor;
+
+// Two hints may point at the same field. Disjoint or partially overlapping
+// outlined inputs make the frame ambiguous.
+static bool collectNeutralEditor(CGImageRef source, CGRect word, float confidence, CGRect loginHint, NeutralEditor *found) {
+    if (CGRectIsEmpty(word)) return true;
+    CGRect outline = waal_neutral_password_field(source, word);
+    if (CGRectIsEmpty(outline)) return true;
+    bool fromPair = !CGRectIsNull(loginHint);
+    if (fromPair) {
+        double gap = (CGRectGetMidY(loginHint) - CGRectGetMidY(outline)) / outline.size.height;
+        if (gap < .7 || gap > 2.3 ||
+            fabs(CGRectGetMidX(loginHint) - CGRectGetMidX(outline)) > .12 * outline.size.width)
+            return true;
+    }
+    if (!CGRectIsNull(found->outline)) {
+        CGRect overlap = CGRectIntersection(found->outline, outline);
+        if (CGRectIsEmpty(overlap) || overlap.size.width < .90 * fmax(found->outline.size.width, outline.size.width) ||
+            overlap.size.height < .85 * fmax(found->outline.size.height, outline.size.height)) return false;
+        found->fromPair |= fromPair;
+        return true;
+    }
+    *found = (NeutralEditor){ word, outline, confidence, fromPair };
+    return true;
+}
+
+static CGRect unfocusedPassword(CGImageRef source, double scale,
+                               WaalTextVisitor veto, void *context, double *editorCenter, CGRect *field,
+                               bool *requiresPair, float *confidence, bool *visionFailed) {
+    double w = CGImageGetWidth(source), h = CGImageGetHeight(source);
+    CGImageRef detail = copyScaledImage(source, lround(w * scale), lround(h * scale));
+    if (!detail) return CGRectNull;
+    VNRecognizeTextRequest *hints = overviewRequest(detail, visionFailed);
+    CGImageRelease(detail);
+    if (!hints) return CGRectNull;
+
+    NeutralEditor found = { .outline = CGRectNull };
+    // Bound accurate reads on busy desktops. If there are more candidates,
+    // uniqueness cannot be proved within this scan.
+    unsigned reads = 0, wordCount = 0, centeredCaptions = 0;
+    CGRect centered = CGRectNull, unmeasuredWord = CGRectNull;
+    float unmeasuredConfidence = 0;
+    for (VNRecognizedTextObservation *observation in hints.results) {
+        CGRect box = observation.boundingBox;
+        NSString *word = [observation topCandidates:1].firstObject.string;
+        if (word.length == 8 && [[word substringFromIndex:1] caseInsensitiveCompare:@"assword"] == NSOrderedSame) {
+            if (++reads > 8) return CGRectNull;
+            wordCount++;
+            float conf = 0;
+            CGRect exact = readPassword(source, CGRectInset(box, -.18 * box.size.width, -.6 * box.size.height), &conf, visionFailed);
+            if (!collectNeutralEditor(source, exact, conf, CGRectNull, &found)) return CGRectNull;
+            unmeasuredWord = exact;
+            unmeasuredConfidence = conf;
+        }
+        // Only a classic form without a measurable outline still needs the
+        // legacy, centered display-name fallback.
+        double centerTolerance = fmax(.035, fmin(.08, .16 * box.size.width));
+        if (fabs(CGRectGetMidX(box) - .5) <= centerTolerance && CGRectGetMidY(box) >= .34 &&
+            CGRectGetMidY(box) <= .63 && box.size.width * w >= 2 * box.size.height * h &&
+            CGRectGetMinX(box) < .5 && CGRectGetMaxX(box) > .5) {
+            centered = box;
+            centeredCaptions++;
+        }
+    }
+
+    for (VNRecognizedTextObservation *upper in hints.results) {
+        for (VNRecognizedTextObservation *lower in hints.results) {
+            if (!possibleCaptionPair(upper.boundingBox, lower.boundingBox, w, h)) continue;
+            if (++reads > 8) return CGRectNull;
+            float conf = 0;
+            CGRect word = passwordBelowCaption(source, upper.boundingBox, lower.boundingBox, NULL, NULL, &conf, visionFailed);
+            if (!collectNeutralEditor(source, word, conf, lower.boundingBox, &found)) return CGRectNull;
+        }
+    }
+    // On the sparse, single-account screen the placeholder can disappear
+    // from Fast OCR while the display name remains legible. Look beneath
+    // that name even when it is off-center; require a real editor outline.
+    if (hints.results.count <= 4) {
+        for (VNRecognizedTextObservation *hint in hints.results) {
+            CGRect box = hint.boundingBox;
+            NSString *text = [hint topCandidates:1].firstObject.string;
+            if ([text rangeOfCharacterFromSet:NSCharacterSet.whitespaceCharacterSet].location == NSNotFound ||
+                box.size.height * h < 5 || box.size.width * w < 2 * box.size.height * h) continue;
+            if (++reads > 8) return CGRectNull;
+            float conf = 0;
+            CGRect word = passwordBelowCaption(source, box, box, NULL, NULL, &conf, visionFailed);
+            if (!collectNeutralEditor(source, word, conf, CGRectNull, &found)) return CGRectNull;
+        }
+    }
+    if (!CGRectIsNull(found.outline)) {
+        *field = found.outline;
+        *editorCenter = CGRectGetMidX(found.outline);
+        *requiresPair = found.fromPair;
+        *confidence = found.confidence;
+        return found.word;
+    }
+
+    *editorCenter = centeredCaptions == 1 ? CGRectGetMidX(centered) : .5;
+    if (wordCount > 1 || centeredCaptions > 1) return CGRectNull;
+    if (!CGRectIsEmpty(unmeasuredWord)) {
+        *confidence = unmeasuredConfidence;
+        return unmeasuredWord;
+    }
+    if (centeredCaptions == 1)
+        return passwordBelowCaption(source, centered, centered, veto, context, confidence, visionFailed);
+    return hints.results.count <= 8 ? findSmallPassword(source, veto, context, confidence, visionFailed) : CGRectNull;
 }
 
 static bool recognizeFrame(CGImageRef source, WaalTextVisitor visitor, void *context, bool *visionFailed) {
@@ -619,18 +744,16 @@ static bool recognizeFrame(CGImageRef source, WaalTextVisitor visitor, void *con
         placeholder = readPassword(source, region, &confidence, visionFailed);
         if (CGRectIsEmpty(placeholder)) return true;
     }
-    id overview = CFBridgingRelease(copyScaledImage(source, lround(w * scale), lround(h * scale)));
-    if (!overview) return false;
-    VNRecognizeTextRequest *existing = nil;
+    bool requiresPair = false;
     if (kind == WaalFieldNone) {
-        existing = overviewRequest((__bridge CGImageRef)overview, visionFailed);
-        if (!existing) return false;
         double editorCenter;
-        placeholder = unfocusedPassword(source, existing, visitor, context, &editorCenter, &confidence, visionFailed);
+        placeholder = unfocusedPassword(source, scale, visitor, context, &editorCenter, &field,
+                                        &requiresPair, &confidence, visionFailed);
         if (CGRectIsEmpty(placeholder)) return true;
-        field = waal_neutral_password_field(source, placeholder);
+        if (CGRectIsEmpty(field)) field = waal_neutral_password_field(source, placeholder);
         measuredField = !CGRectIsEmpty(field);
         if (!measuredField) {
+            if (requiresPair) return true;
             // On a centered form the measured word inset gives the scale for
             // the context reads. A shifted form requires its visible outline.
             if (fabs(editorCenter - .5) > .035) return true;
@@ -643,45 +766,50 @@ static bool recognizeFrame(CGImageRef source, WaalTextVisitor visitor, void *con
                                ew / w, eh / h);
         }
         kind = WaalFieldPlaceholderCandidate;
-        double contextScale = fmin(1.0, fmax(scale, 290.0 / (field.size.width * w)));
-        if (contextScale >= .95) contextScale = 1.0;
-        if (contextScale != scale) {
-            overview = CFBridgingRelease(copyScaledImage(source, lround(w * contextScale), lround(h * contextScale)));
-            if (!overview) return false;
-            existing = nil;
-        }
+        scale = fmin(1.0, fmax(scale, 290.0 / (field.size.width * w)));
+        if (scale >= .95) scale = 1.0;
     }
-    CGRect masked = kind == WaalFieldMasked ? CGRectInset(field, -.002, -.002) : CGRectNull;
-    if (!visitOverview((__bridge CGImageRef)overview, existing, masked, visitor, context, visionFailed)) return false;
     double ew = field.size.width * w, eh = field.size.height * h;
-    // The overview may omit small account tiles, including "Other user".
-    double cornerHeight = fmin(floor(h / 3.0), ew);
-    CGRect corner = CGRectMake(0, h - cornerHeight, fmin(w / 3.0, 1.5 * ew), cornerHeight);
-    double detailScale = eh < 32 ? fmin(5.0, 48.0 / eh) : 1.0;
-    if (!visitDetailText(source, corner, detailScale, CornerText, 16, visitor, context, visionFailed)) return false;
-    // Vision can turn the input-language abbreviation into a longer word
-    // when the guest is scaled to fit a window. Re-read the indicator in
-    // original pixels. This optional read can only repair a matching line.
-    CGRect layout = CGRectMake(w - 0.38 * ew, h - 1.51 * eh, 0.13 * ew, 0.64 * eh);
-    visitDetailText(source, layout, detailScale, LayoutText, 1, visitor, context, visionFailed);
-    // Fast can misread a centered name even on a large remote display
-    // resized to a wide window. Read its native pixels at every guest DPI.
     CGRect name = CGRectMake(CGRectGetMidX(field) * w - 0.8 * ew,
                              (1.0 - CGRectGetMidY(field)) * h - 3.1 * eh,
                              1.6 * ew, 2.45 * eh);
-    // A two-line caption needs an independent editor measurement to anchor both lines.
-    if (!visitDetailText(source, name, 1.0, AccountText, measuredField ? 2 : 1, visitor, context, visionFailed)) return false;
-    if (eh < 32) {
-        // A compressed "Other user" or instruction just below the editor
-        // may also disappear from the fast window-wide pass.
+    // Scale with the Windows control, so the smaller directory login remains
+    // legible when the client fits a large remote desktop into a small window.
+    double captionScale = fmin(5.0, fmax(1.0, 64.0 / eh));
+    NSArray *captions = readAccountCaptions(source, &name, captionScale, visionFailed);
+    if (!captions) return false;
+    if (captions.count > (measuredField ? 2u : 1u)) return true;
+    bool paired = captions.count == 2;
+    if (requiresPair && !paired) return true;
+    double detailScale = eh < 32 ? fmin(5.0, 48.0 / eh) : 1.0;
+    if (!paired) {
+        // A single display name offers no independent account identity. Keep
+        // checking the whole guest for competing forms in that case.
+        id overview = CFBridgingRelease(copyScaledImage(source, lround(w * scale), lround(h * scale)));
+        CGRect masked = kind == WaalFieldMasked ? CGRectInset(field, -.002, -.002) : CGRectNull;
+        if (!overview || !visitOverview((__bridge CGImageRef)overview, masked, visitor, context, visionFailed))
+            return false;
+        CGRect layout = CGRectMake(w - 0.38 * ew, h - 1.51 * eh, 0.13 * ew, 0.64 * eh);
+        visitDetailText(source, layout, detailScale, LayoutText, 1, visitor, context, visionFailed);
+    }
+    // The directory form supplies its own identity. Check its controls and
+    // Windows account tiles without interpreting captions on the wallpaper.
+    double cornerHeight = fmin(floor(h / 3.0), paired ? 4.2 * eh : ew);
+    double cornerWidth = fmin(w / 3.0, (paired ? 1.2 : 1.5) * ew);
+    CGRect corner = CGRectMake(0, h - cornerHeight, cornerWidth, cornerHeight);
+    if (!visitDetailText(source, corner, detailScale, CornerText, 16, visitor, context, visionFailed)) return false;
+    if (!visitDetailResults(source, name, captions, paired ? PairedAccountText : AccountText, visitor, context))
+        return false;
+    if (paired || eh < 32) {
         CGRect below = CGRectMake(CGRectGetMidX(field) * w - 0.85 * ew,
                                   (1.0 - field.origin.y) * h + 0.05 * eh,
                                   1.7 * ew, 3.8 * eh);
-        if (!visitDetailText(source, below, detailScale, OverviewText, 16, visitor, context, visionFailed)) return false;
+        if (CGRectGetMinY(below) < h &&
+            !visitDetailText(source, below, detailScale, OverviewText, 16, visitor, context, visionFailed)) return false;
     }
     CGRect box = kind == WaalFieldMasked ? field : placeholder;
     if (kind == WaalFieldPlaceholderCandidate) {
-        visitor(context, EditorBounds, NULL, 0, 1.0, CGRectGetMidX(field), CGRectGetMidY(field),
+        visitor(context, measuredField ? EditorBounds : EstimatedEditorBounds, NULL, 0, 1.0, CGRectGetMidX(field), CGRectGetMidY(field),
                 field.size.width, field.size.height);
     }
     visitor(context, kind == WaalFieldMasked ? MaskedField : VerifiedPlaceholder, NULL, 0,

@@ -185,8 +185,10 @@ enum Label {
     Password,
     MaskedField,
     EditorBounds,
+    EstimatedEditorBounds,
     Name,
     Address,
+    TileAddress,
     Conflict,
     SmallMark,
     IconFragment,
@@ -211,6 +213,7 @@ const EDITOR_BOUNDS: i32 = 3;
 const CORNER_TEXT: i32 = 4;
 const ACCOUNT_TEXT: i32 = 5;
 const LAYOUT_TEXT: i32 = 6;
+const ESTIMATED_EDITOR_BOUNDS: i32 = 9;
 
 extern "C" fn visit_line(
     context: *mut c_void,
@@ -252,11 +255,16 @@ extern "C" fn visit_line(
             {
                 return;
             }
-            label
+            if kind == CORNER_TEXT && label == Label::Address {
+                Label::TileAddress
+            } else {
+                label
+            }
         }
         MASKED_FIELD => Label::MaskedField,
         VERIFIED_PLACEHOLDER => Label::Password,
         EDITOR_BOUNDS => Label::EditorBounds,
+        ESTIMATED_EDITOR_BOUNDS => Label::EstimatedEditorBounds,
         _ => Label::Conflict,
     };
     let line = Line {
@@ -282,7 +290,10 @@ extern "C" fn visit_line(
 // participate in classification, even if the cropped field reads "Password".
 fn merge_detail(lines: &mut Vec<Line>, verified: Line) {
     let mut overlaps = lines.iter_mut().filter(|line| {
-        if line.label == Label::EditorBounds {
+        if matches!(
+            line.label,
+            Label::EditorBounds | Label::EstimatedEditorBounds
+        ) {
             return false;
         }
         let dx = (line.x - verified.x).abs();
@@ -439,25 +450,69 @@ fn classify(lines: &[Line]) -> LockScreenObservation {
     }
     let mut account = None;
     let mut field = None;
-    let mut editors = lines
-        .iter()
-        .filter(|line| matches!(line.label, Label::EditorBounds | Label::MaskedField));
+    let mut editors = lines.iter().filter(|line| {
+        matches!(
+            line.label,
+            Label::EditorBounds | Label::EstimatedEditorBounds | Label::MaskedField
+        )
+    });
     let editor = editors.next();
     if editors.next().is_some()
         || editor.is_some_and(|e| {
-            // At the client's minimum size the sign-in group can sit slightly
-            // to one side. Limit that offset to a fraction of the editor itself.
-            (e.x - 0.50).abs() > (0.16 * e.width).clamp(0.03, 0.08) || !(0.20..=0.56).contains(&e.y)
+            // Only the fallback for a missing outline infers a centered editor.
+            e.label == Label::EstimatedEditorBounds
+                && ((e.x - 0.50).abs() > (0.16 * e.width).clamp(0.03, 0.08)
+                    || !(0.20..=0.56).contains(&e.y))
         })
     {
         return Other;
     }
     for line in lines {
         // Only guest pixels reach the classifier, including the very top row.
-        if matches!(line.label, Label::Conflict | Label::Address) {
+        if matches!(
+            line.label,
+            Label::Conflict | Label::Address | Label::TileAddress
+        ) {
             return Other;
         }
-        if line.label == Label::EditorBounds {
+        if matches!(
+            line.label,
+            Label::EditorBounds | Label::EstimatedEditorBounds
+        ) {
+            continue;
+        }
+        // Check the form before interpreting either lower corner. A compact
+        // window can place the actual password or name inside those regions.
+        if matches!(line.label, Label::Password | Label::MaskedField) {
+            if field.is_some()
+                || (line.label == Label::Password
+                    && (line.confidence < 0.50 || !placeholder_in_editor(line, editor)))
+            {
+                return Other;
+            }
+            field = Some(line);
+            continue;
+        }
+        if line.label == Label::Name
+            && line.confidence >= 0.50
+            && editor.map_or_else(
+                || {
+                    (line.x - 0.5).abs() <= 0.035
+                        && (0.34..=0.63).contains(&line.y)
+                        && (0.010..=0.120).contains(&line.height)
+                },
+                |e| {
+                    (line.x - e.x).abs() <= (0.16 * e.width).min(0.035)
+                        && line.y > e.y
+                        && (e.label != Label::EstimatedEditorBounds
+                            || (0.34..=0.63).contains(&line.y))
+                        && (0.35..=2.0).contains(&(line.height / e.height))
+                },
+            )
+        {
+            if account.replace(line).is_some() {
+                return Other;
+            }
             continue;
         }
         // Known Windows account tiles sit in the bottom-left corner. They
@@ -473,35 +528,21 @@ fn classify(lines: &[Line]) -> LockScreenObservation {
         }
         if line.label == Label::SmallMark
             && ((line.y < 0.09 && line.x > 0.65)
-                || (line.x > 0.50 && line.x < 0.68 && (0.30..0.58).contains(&line.y)))
+                || editor.map_or_else(
+                    || line.x > 0.50 && line.x < 0.68 && (0.30..0.58).contains(&line.y),
+                    |e| {
+                        (0.20..=0.51).contains(&((line.x - e.x) / e.width))
+                            && (line.y - e.y).abs() <= 0.5 * e.height
+                            && line.width <= 0.20 * e.width
+                            && line.height <= e.height
+                    },
+                ))
         {
             continue;
         }
         // Do not accept forms with unrelated text, duplicate names/placeholders
         // or many controls, even if they contain Password in the right place.
-        match line.label {
-            Label::Name
-                if line.confidence >= 0.50
-                    && (line.x - editor.map_or(0.50, |e| e.x)).abs() <= 0.035
-                    && (0.34..=0.63).contains(&line.y)
-                    && editor.map_or_else(
-                        || (0.010..=0.120).contains(&line.height),
-                        |e| (0.35..=2.0).contains(&(line.height / e.height)),
-                    )
-                    && account.is_none() =>
-            {
-                account = Some(line)
-            }
-            Label::Password
-                if line.confidence >= 0.50
-                    && placeholder_in_editor(line, editor)
-                    && field.is_none() =>
-            {
-                field = Some(line)
-            }
-            Label::MaskedField if field.is_none() => field = Some(line),
-            _ => return Other,
-        }
+        return Other;
     }
     if let (Some(name), Some(password)) = (account, field) {
         let gap = name.y - password.y;

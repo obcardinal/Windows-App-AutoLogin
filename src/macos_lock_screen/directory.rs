@@ -22,7 +22,7 @@ impl<'a> FrameRead<'a> {
         }
     }
 
-    pub(super) fn observation(self, success: bool) -> LockScreenObservation {
+    pub(super) fn observation(mut self, success: bool) -> LockScreenObservation {
         use LockScreenObservation::{AccountPassword, Other, Password, Unavailable};
         if !success {
             return Unavailable;
@@ -58,65 +58,41 @@ impl<'a> FrameRead<'a> {
                     && (l.x - editor.x).abs() <= 0.09 * editor.width
             })
             || !(0.8..=2.1).contains(&((login.y - editor.y) / editor.height))
-            || name.y - name.height * 0.5 <= login.y + login.height * 0.5
+            // At small guest scales Vision boxes for two separate baselines can
+            // overlap slightly. Keep that tolerance below a tenth of the shorter row.
+            || name.y - name.height * 0.5 < login.y + login.height * 0.4
             || name.height < login.height * 1.2
             || !self.lines.iter().all(valid_line)
         {
             return Other;
         }
 
-        let mut controls = Vec::new();
-        let (mut name_seen, mut login_seen) = (false, false);
-        for line in self.lines {
-            // Correct at most one fast read of each accurately confirmed row.
-            let seen = if matches!(line.label, Label::Name | Label::Other) && same_row(&line, name)
-            {
-                Some(&mut name_seen)
-            } else if matches!(line.label, Label::Address | Label::Other) && same_row(&line, login)
-            {
-                Some(&mut login_seen)
-            } else {
-                None
-            };
-            if let Some(seen) = seen {
-                if *seen {
-                    return Other;
-                }
-                *seen = true;
-                continue;
+        // A measured two-line form is read directly from the guest. The
+        // remaining lines are its editor, actions and account-tile vetoes.
+        // A form at the lower left can put its login in the tile crop too.
+        // Discard only a duplicate over the same accurately verified glyphs.
+        self.lines.retain(|line| match line.label {
+            Label::TileAddress => {
+                (line.x - login.x).abs() + line.width * 0.5 > login.width * 0.53
+                    || (line.y - login.y).abs() > login.height * 0.2
+                    || line.height > login.height * 1.5
             }
-            // Peripheral copy can be part of the wallpaper. Keep all explicit
-            // sign-in conflicts and all text overlapping the credential group.
-            let dx = (line.x - editor.x).abs();
-            let outside_group = dx > editor.width * 0.8
-                && (dx - line.width * 0.5 > editor.width * 0.72
-                    || (line.y - editor.y).abs() - line.height * 0.5 > editor.height * 4.0);
-            if outside_group
-                && matches!(
-                    line.label,
-                    Label::Name | Label::Other | Label::SmallMark | Label::IconFragment
-                )
+            // The action crop is wider than the editor so it can read whole
+            // options. Its side margins can also contain clipped wallpaper.
+            Label::Name | Label::Other | Label::SmallMark | Label::IconFragment
+                if line.y < editor.y =>
             {
-                continue;
+                (line.x - editor.x).abs() <= editor.width * 0.5
             }
-            controls.push(line);
-        }
-        controls.push(*name);
-        if classify(&controls) == Password {
+            _ => true,
+        });
+        self.lines.push(*name);
+        if classify(&self.lines) == Password {
             AccountPassword(account)
         } else {
             Other
         }
     }
-}
-
-fn same_row(fast: &Line, accurate: &Line) -> bool {
-    let overlap = |a: f64, wa: f64, b: f64, wb: f64| {
-        ((a + wa * 0.5).min(b + wb * 0.5) - (a - wa * 0.5).max(b - wb * 0.5)).max(0.0)
-    };
-    overlap(fast.x, fast.width, accurate.x, accurate.width)
-        * overlap(fast.y, fast.height, accurate.y, accurate.height)
-        >= 0.5 * (fast.width * fast.height).max(accurate.width * accurate.height)
 }
 
 fn directory_account(text: &str, usernames: &[&str]) -> Option<usize> {

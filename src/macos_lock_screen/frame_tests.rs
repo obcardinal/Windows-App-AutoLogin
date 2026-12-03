@@ -65,7 +65,7 @@ fn observe_editor(
         GuestCaptions {
             instruction,
             tile_caption,
-            qualified_user: None,
+            ..Default::default()
         },
         &[],
     )
@@ -76,6 +76,7 @@ struct GuestCaptions<'a> {
     instruction: Option<(&'a str, usize, usize, usize)>,
     tile_caption: Option<&'a str>,
     qualified_user: Option<&'a str>,
+    editor_position: Option<(usize, usize)>,
 }
 
 fn read_editor(
@@ -87,11 +88,13 @@ fn read_editor(
     accounts: &[&str],
 ) -> LockScreenObservation {
     // Window and editor sizes vary independently, as they do when resizing the RDP client.
-    let center = width as f64 / 2.;
+    let (center, top) = captions.editor_position.map_or_else(
+        || (width as f64 / 2., (height as f64 * 0.56).round()),
+        |(x, y)| (x as f64, y as f64),
+    );
     let (extra_text, instruction_x, instruction_y, instruction_size) = captions
         .instruction
         .unwrap_or(("", width / 2, height / 5, 28));
-    let top = (height as f64 * 0.56).round();
     let scale = editor_width as f64 / 300.;
     let name_size = 36_f64.max(18. / scale);
     let password_size = 15_f64.max(9. / scale);
@@ -159,6 +162,10 @@ fn read_editor(
         </svg>"##
     );
 
+    read_svg(&svg, width, height, accounts)
+}
+
+fn read_svg(svg: &str, width: usize, height: usize, accounts: &[&str]) -> LockScreenObservation {
     // An NSImage's default screen representation may use the host display's scale.
     // Its TIFF representation rasterizes these SVG dimensions at one pixel per point.
     autoreleasepool(|_| {
@@ -236,6 +243,12 @@ fn rejects_a_wrong_qualified_user_and_competing_sign_in_controls() {
             None,
             Some(("Sign-in options", 683, 518, 18)),
         ),
+        (
+            r"LAB\rowan.lee@example.test",
+            "Password",
+            None,
+            Some(("second@example.test", 683, 518, 18)),
+        ),
         (r"LAB\rowan.lee@example.test", "PIN", None, None),
     ] {
         assert_eq!(
@@ -247,12 +260,193 @@ fn rejects_a_wrong_qualified_user_and_competing_sign_in_controls() {
                 GuestCaptions {
                     qualified_user: Some(qualified_user),
                     tile_caption: tile,
-                    instruction
+                    instruction,
+                    ..Default::default()
                 },
                 &expected,
             ),
             LockScreenObservation::Other,
             "{qualified_user:?}, {placeholder:?}, {tile:?}, {instruction:?}"
+        );
+    }
+}
+
+#[test]
+fn directory_login_uses_the_form_even_when_the_wallpaper_mentions_sign_in() {
+    let accounts = ["robin.lee@example.test", "rowan.lee@example.test"];
+    for (width, height, editor, underline, text, x, y) in [
+        (1366, 768, 300, "#3173d0", "Sign-in options", 1093, 154),
+        (
+            2560,
+            1440,
+            600,
+            "#767676",
+            "https://help.example.test",
+            2048,
+            288,
+        ),
+        (2560, 1440, 600, "#767676", "Password", 2048, 288),
+        // The extra word is inside the search band but has no editor around it.
+        (1366, 768, 300, "#767676", "Password", 273, 384),
+    ] {
+        assert_eq!(
+            read_editor(
+                (width, height),
+                editor,
+                "Password",
+                underline,
+                GuestCaptions {
+                    instruction: Some((text, x, y, 28)),
+                    qualified_user: Some(r"LAB\rowan.lee@example.test"),
+                    ..Default::default()
+                },
+                &accounts,
+            ),
+            LockScreenObservation::AccountPassword(1),
+            "{width}×{height}, wallpaper {text:?}"
+        );
+    }
+}
+
+#[test]
+fn directory_login_rejects_duplicate_usernames_even_when_case_differs() {
+    assert_eq!(
+        read_editor(
+            (1366, 768),
+            300,
+            "Password",
+            "#3173d0",
+            GuestCaptions {
+                qualified_user: Some(r"LAB\rowan.lee@example.test"),
+                ..Default::default()
+            },
+            &["rowan.lee@example.test", " ROWAN.LEE@example.test "],
+        ),
+        LockScreenObservation::Other,
+    );
+}
+
+#[test]
+fn directory_login_follows_the_form_across_portrait_and_landscape_windows() {
+    let accounts = ["robin.lee@example.test", "rowan.lee@example.test"];
+    for (width, height, x, y, underline) in [
+        (1920, 1080, 440, 240, "#3173d0"),
+        (1920, 1080, 1470, 850, "#767676"),
+        (900, 1440, 660, 300, "#3173d0"),
+        (900, 1440, 250, 1160, "#767676"),
+    ] {
+        assert_eq!(
+            read_editor(
+                (width, height),
+                300,
+                "Password",
+                underline,
+                GuestCaptions {
+                    editor_position: Some((x, y)),
+                    qualified_user: Some(r"LAB\rowan.lee@example.test"),
+                    ..Default::default()
+                },
+                &accounts,
+            ),
+            LockScreenObservation::AccountPassword(1),
+            "{width}×{height}, editor at ({x}, {y})"
+        );
+    }
+}
+
+#[test]
+fn directory_login_can_share_the_corner_with_windows_account_tiles() {
+    for (tile, expected) in [
+        (None, LockScreenObservation::AccountPassword(0)),
+        (
+            Some(("Other user", 57, 950, 14)),
+            LockScreenObservation::Other,
+        ),
+    ] {
+        assert_eq!(
+            read_editor(
+                (1600, 1080),
+                300,
+                "Password",
+                "#3173d0",
+                GuestCaptions {
+                    editor_position: Some((225, 1015)),
+                    qualified_user: Some(r"LAB\rowan.lee@example.test"),
+                    instruction: tile,
+                    ..Default::default()
+                },
+                &["rowan.lee@example.test"],
+            ),
+            expected,
+            "corner tile {tile:?}"
+        );
+    }
+}
+
+#[test]
+fn a_single_name_can_move_with_its_measured_password_editor() {
+    for (width, height, x, y, underline) in [
+        (1440, 900, 325, 280, "#3173d0"),
+        (900, 1440, 640, 1000, "#767676"),
+    ] {
+        assert_eq!(
+            read_editor(
+                (width, height),
+                300,
+                "Password",
+                underline,
+                GuestCaptions {
+                    editor_position: Some((x, y)),
+                    ..Default::default()
+                },
+                &[],
+            ),
+            LockScreenObservation::Password,
+            "{width}×{height}, editor at ({x}, {y})"
+        );
+    }
+
+    // Same off-center text positions as the neutral editor, without its outline.
+    let text_only = r##"<svg xmlns="http://www.w3.org/2000/svg" width="900" height="1440">
+      <rect width="100%" height="100%" fill="#263452"/>
+      <g transform="translate(640 1000)" font-family="Helvetica" fill="#eee">
+        <text y="-40" text-anchor="middle" font-size="36">Example Person</text>
+        <text x="-138" y="23" font-size="15">Password</text>
+      </g>
+    </svg>"##;
+    assert_eq!(
+        read_svg(text_only, 900, 1440, &[]),
+        LockScreenObservation::Other
+    );
+}
+
+#[test]
+fn relocated_directory_form_still_rejects_other_accounts_and_sign_in_methods() {
+    for (login, placeholder, action) in [
+        (r"LAB\robin.lee@example.test", "Password", None),
+        (r"LAB\rowan.lee@example.test", "PIN", None),
+        (
+            r"LAB\rowan.lee@example.test",
+            "Password",
+            Some(("Sign-in options", 1470, 938, 18)),
+        ),
+    ] {
+        assert_eq!(
+            read_editor(
+                (1920, 1080),
+                300,
+                placeholder,
+                "#767676",
+                GuestCaptions {
+                    editor_position: Some((1470, 850)),
+                    qualified_user: Some(login),
+                    instruction: action,
+                    ..Default::default()
+                },
+                &["rowan.lee@example.test"],
+            ),
+            LockScreenObservation::Other,
+            "login={login:?}, placeholder={placeholder:?}, action={action:?}"
         );
     }
 }
