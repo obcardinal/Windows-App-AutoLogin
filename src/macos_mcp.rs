@@ -350,12 +350,12 @@ fn tool_result(text: &str, is_error: bool) -> Value {
 fn tool_descriptors() -> Value {
     json!([
         {
-            "name": "list_accounts", "description": "List the accounts available for Enter on this Mac, with their IDs and email addresses.",
+            "name": "list_accounts", "description": "List accounts available for Enter on this Mac, with IDs and email addresses. When asked to open a desktop by company name, use this list to match the name to part of an email domain, ignoring case.",
             "inputSchema": {"type": "object", "properties": {}, "additionalProperties": false},
             "annotations": {"readOnlyHint": true}
         },
         {
-            "name": "enter_account", "description": "Start the same Enter action as the Windows App AutoLogin Accounts window for the selected account. A successful response means the request was accepted.",
+            "name": "enter_account", "description": "Open the selected desktop using Enter in Windows App AutoLogin. For a company name, use the ID of the unique match from list_accounts. If several accounts match, ask which one to open. If none match, report that to the user. A successful response means the request was accepted.",
             "inputSchema": {"type": "object", "properties": {"account_id": {"type": "string", "minLength": 1, "description": "Exact ID from list_accounts."}}, "required": ["account_id"], "additionalProperties": false},
             "annotations": {"readOnlyHint": false, "idempotentHint": false, "openWorldHint": true}
         }
