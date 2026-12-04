@@ -764,6 +764,23 @@ struct SettingsTest {
             precondition(!switches.contains { $0.identifier?.rawValue == "mcp_enabled" })
             let labels = elements(view, NSTextField.self).map(\.stringValue)
             precondition(labels.contains("Local MCP server") && labels.contains("Starts when a client connects."))
+            if clients.isEmpty {
+                let info = elements(view, NSButton.self).first { $0.identifier?.rawValue == "mcpToolsInfo" }!
+                precondition(info.accessibilityLabel() == "About AI request examples")
+                let titleRow = info.superview as! NSStackView
+                precondition((titleRow.arrangedSubviews.first as? NSTextField)?.stringValue == "Local MCP server")
+                precondition(titleRow.arrangedSubviews.last === info)
+                precondition(!labels.contains("What to ask your AI assistant"))
+                precondition(info.sendAction(info.action, to: info.target))
+                let help = elements(view, NSTextField.self).map(\.stringValue)
+                for text in ["What to ask your AI assistant", "Ask your AI assistant to open a VM by company name. It matches the name to the domain in your account email.",
+                             "Open a desktop", "Open the Contoso VM.",
+                             "List available accounts", "Which Windows App accounts can I open?"] {
+                    precondition(help.contains(text), "Missing MCP help text: " + text)
+                }
+                precondition(info.sendAction(info.action, to: info.target))
+                precondition(!elements(view, NSTextField.self).contains { $0.stringValue == "What to ask your AI assistant" })
+            }
             let missing = allClients.filter { !clients.contains($0.0) }.map { $0.1 }.sorted()
             let footer = elements(view, NSTextField.self).first { $0.identifier?.rawValue == "missingMCPClients" }
             if missing.isEmpty {

@@ -1,6 +1,8 @@
 #[cfg(target_os = "macos")]
 use crate::macos_mcp_clients::Provider;
 use crate::models::MonitorControlState;
+#[cfg(target_os = "macos")]
+use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use std::path::{Path, PathBuf};
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 use std::time::{Duration, Instant};
@@ -90,6 +92,8 @@ const IPC_SOCKET_FILE_NAME: &str = "ipc.sock";
 #[cfg(target_os = "macos")]
 const MACOS_LOCAL_IPC_MAX_BYTES: usize = 128;
 #[cfg(target_os = "macos")]
+const MACOS_MCP_OPEN_VM_MAX_FRAME_BYTES: usize = 512;
+#[cfg(target_os = "macos")]
 const MAX_IPC_COMMANDS_PER_TICK: usize = 16;
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 const IPC_COMMAND_ACTIVATE: &str = "activate";
@@ -103,6 +107,10 @@ const IPC_COMMAND_MCP_LIST: &str = "mcp:list";
 const IPC_COMMAND_MCP_STATUS: &str = "mcp:status";
 #[cfg(target_os = "macos")]
 const IPC_COMMAND_MCP_ENTER: &str = "mcp:enter:";
+#[cfg(target_os = "macos")]
+const IPC_COMMAND_MCP_OPEN_VM: &str = "mcp:open-vm:";
+#[cfg(target_os = "macos")]
+pub(crate) const MAX_MCP_COMPANY_BYTES: usize = 253;
 #[cfg(target_os = "macos")]
 const MAX_MCP_REPLY_BYTES: u64 = 2 * crate::storage::MAX_CONFIG_FILE_BYTES;
 #[cfg(target_os = "macos")]
@@ -186,7 +194,8 @@ pub(crate) struct LocalIpcServer {
 }
 
 #[cfg(any(target_os = "macos", target_os = "windows"))]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(target_os = "windows", derive(Copy))]
 pub(crate) enum LocalIpcCommand {
     Activate,
     #[cfg(target_os = "macos")]
@@ -201,6 +210,11 @@ pub(crate) enum LocalIpcCommand {
     McpEnter {
         client: Option<Provider>,
         account_id: uuid::Uuid,
+    },
+    #[cfg(target_os = "macos")]
+    McpOpenVm {
+        client: Option<Provider>,
+        company: String,
     },
     #[cfg(target_os = "macos")]
     BeginVmWindowCapture {
@@ -1610,6 +1624,26 @@ pub(crate) fn mcp_enter_account(client: Option<Provider>, id: &str) -> anyhow::R
 }
 
 #[cfg(target_os = "macos")]
+pub(crate) fn normalized_mcp_company(value: &str) -> Option<&str> {
+    let company = value.trim();
+    (company.len() <= MAX_MCP_COMPANY_BYTES
+        && !value.chars().any(char::is_control)
+        && company.chars().any(char::is_alphanumeric))
+    .then_some(company)
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn mcp_open_vm(client: Option<Provider>, company: &str) -> anyhow::Result<McpResponse> {
+    let company = normalized_mcp_company(company)
+        .ok_or_else(|| anyhow::anyhow!("Invalid MCP company name"))?;
+    let command = format!(
+        "{IPC_COMMAND_MCP_OPEN_VM}{}",
+        URL_SAFE_NO_PAD.encode(company)
+    );
+    mcp_request(&command, client)
+}
+
+#[cfg(target_os = "macos")]
 fn read_macos_local_ipc_ack(
     stream: &mut UnixStream,
     acknowledgement_timeout: Duration,
@@ -1889,7 +1923,7 @@ fn local_ipc_command_from_validated_stream(
             Ok(0) => break,
             Ok(1) if byte[0] == b'\n' => break,
             Ok(1) => {
-                if message.len() == MACOS_LOCAL_IPC_MAX_BYTES {
+                if message.len() == MACOS_MCP_OPEN_VM_MAX_FRAME_BYTES {
                     return Ok(None);
                 }
                 message.push(byte[0]);
@@ -1955,7 +1989,13 @@ fn parse_local_ipc_challenge_response(
     if challenge != expected_challenge {
         return None;
     }
-    parse_local_ipc_command(command)
+    let command = parse_local_ipc_command(command)?;
+    if message.len() > MACOS_LOCAL_IPC_MAX_BYTES
+        && !matches!(command, LocalIpcCommand::McpOpenVm { .. })
+    {
+        return None;
+    }
+    Some(command)
 }
 
 #[cfg(any(target_os = "macos", target_os = "windows"))]
@@ -1990,6 +2030,11 @@ fn parse_local_ipc_command(message: &str) -> Option<LocalIpcCommand> {
         if let Some(id) = command.strip_prefix(IPC_COMMAND_MCP_ENTER) {
             let account_id = uuid::Uuid::parse_str(id).ok()?;
             return Some(LocalIpcCommand::McpEnter { client, account_id });
+        }
+        if let Some(encoded) = command.strip_prefix(IPC_COMMAND_MCP_OPEN_VM) {
+            let bytes = URL_SAFE_NO_PAD.decode(encoded).ok()?;
+            let company = normalized_mcp_company(std::str::from_utf8(&bytes).ok()?)?.to_owned();
+            return Some(LocalIpcCommand::McpOpenVm { client, company });
         }
     }
 
@@ -3884,7 +3929,7 @@ mod tests {
         );
         assert!(consume_command.contains("let acknowledgement = self.pipe.take();"));
         let commit = supervisor_dispatch
-            .find("if !self.handle_authorized_local_ipc_command(peer_command.command)")
+            .find("if !self.handle_authorized_local_ipc_command(peer_command.command.clone())")
             .unwrap();
         let reject_without_ack = commit + supervisor_dispatch[commit..].find("continue;").unwrap();
         let acknowledge = reject_without_ack
@@ -3929,7 +3974,7 @@ mod tests {
         assert!(consume_command.contains("acknowledgement: Some(stream)"));
 
         let commit = supervisor_dispatch
-            .find("if !self.handle_authorized_local_ipc_command(peer_command.command)")
+            .find("if !self.handle_authorized_local_ipc_command(peer_command.command.clone())")
             .unwrap();
         let reject_without_ack = commit + supervisor_dispatch[commit..].find("continue;").unwrap();
         let acknowledge = reject_without_ack
@@ -4000,6 +4045,47 @@ mod tests {
             parse_local_ipc_command(&format!("mcp:enter:{account_id}:other")),
             None
         );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn mcp_open_vm_ipc_validates_and_roundtrips_company_names() {
+        let challenge = "0123456789abcdef0123456789abcdef";
+        let longest = "x".repeat(MAX_MCP_COMPANY_BYTES);
+        for name in ["Contoso", "Société: Test", &longest] {
+            let encoded = URL_SAFE_NO_PAD.encode(name);
+            for client in std::iter::once(None).chain(Provider::ALL.map(Some)) {
+                let provider = client.map(|p| format!("{}:", p.key())).unwrap_or_default();
+                let request = format!("{challenge}:{provider}{IPC_COMMAND_MCP_OPEN_VM}{encoded}");
+                assert!(request.len() <= MACOS_MCP_OPEN_VM_MAX_FRAME_BYTES);
+                assert_eq!(
+                    parse_local_ipc_challenge_response(&request, challenge),
+                    Some(LocalIpcCommand::McpOpenVm {
+                        client,
+                        company: name.into()
+                    })
+                );
+            }
+        }
+        assert_eq!(normalized_mcp_company("  Contoso "), Some("Contoso"));
+        let too_long = "x".repeat(MAX_MCP_COMPANY_BYTES + 1);
+        for name in ["", "  ", ".-", "\nContoso", "AC\0ME", "AC\r\nME", &too_long] {
+            assert!(normalized_mcp_company(name).is_none());
+            let encoded = URL_SAFE_NO_PAD.encode(name);
+            assert!(
+                parse_local_ipc_command(&format!("{IPC_COMMAND_MCP_OPEN_VM}{encoded}")).is_none()
+            );
+        }
+        for encoded in ["*", "_w", "Q29udG9zbw==", "Qzpj\nmcp:list"] {
+            assert!(
+                parse_local_ipc_command(&format!("{IPC_COMMAND_MCP_OPEN_VM}{encoded}")).is_none()
+            );
+        }
+        let padded_activate = format!(
+            "{challenge}:activate{}",
+            " ".repeat(MACOS_LOCAL_IPC_MAX_BYTES)
+        );
+        assert!(parse_local_ipc_challenge_response(&padded_activate, challenge).is_none());
     }
 
     #[cfg(target_os = "macos")]

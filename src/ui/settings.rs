@@ -288,7 +288,22 @@ pub fn show(ui: &mut egui::Ui, app: &mut AutoLoginApp) -> f32 {
                 egui::Frame::new()
                     .inner_margin(egui::Margin::same(SETTINGS_CARD_PADDING))
                     .show(ui, |ui| {
-                        ui.label("Local MCP server");
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 4.0;
+                            ui.label("Local MCP server");
+                            super::accounts::info_button(
+                                ui,
+                                "What to ask your AI assistant",
+                                "Ask your AI assistant to open a VM by company name. It matches the name to the domain in your account email.",
+                                &[
+                                    ("Open a desktop", "Open the Contoso VM."),
+                                    (
+                                        "List available accounts",
+                                        "Which Windows App accounts can I open?",
+                                    ),
+                                ],
+                            );
+                        });
                         ui.add_space(4.0);
                         ui.label(egui::RichText::new("Starts when a client connects.").small().color(theme::MUTED));
                     });

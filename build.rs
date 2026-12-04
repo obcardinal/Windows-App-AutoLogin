@@ -218,6 +218,7 @@ fn build_swift_ui() {
         "Accounts.swift",
         "Diagnostics.swift",
         "NativeControls.swift",
+        "NativeHelp.swift",
         "NativeChoicePopup.swift",
         "NativeTheme.swift",
         "NativeLabelSelection.swift",

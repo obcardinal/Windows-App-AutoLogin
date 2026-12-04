@@ -134,6 +134,17 @@ final class SettingsController: NSViewController {
     private let pasteboard: NSPasteboard
     private var detectedClients: Set<String>?
     private var clientDiscoveryVisit: Int?
+    private var mcpHelpBubble: NativeHelpPopover?
+    private var mcpHelpEvents: Any?
+    private lazy var mcpToolsInfo: NativeInfoButton = {
+        let help = NativeHelp(summary: "Ask your AI assistant to open a VM by company name. It matches the name to the domain in your account email.", sections: [
+            ("Open a desktop", "Open the Contoso VM."),
+            ("List available accounts", "Which Windows App accounts can I open?")
+        ])
+        let button = NativeInfoButton(title: "AI request examples", help: help)
+        button.execute = { [weak self] in self?.toggleMCPHelp() }
+        return button
+    }()
     private lazy var copyMCPButton: NativeActionButton = {
         let label = "Copy MCP configuration"
         let button = NativeActionButton(title: "", target: self, action: #selector(copyMCPConfiguration(_:)))
@@ -210,6 +221,10 @@ final class SettingsController: NSViewController {
     }
     required init?(coder: NSCoder) { fatalError("Use init()") }
 
+    deinit {
+        if let mcpHelpEvents { NSEvent.removeMonitor(mcpHelpEvents) }
+    }
+
     override func loadView() {
         view = NSView(frame: NSRect(x: 0, y: 0, width: 552, height: 228))
         picker.selectedSegment = section.rawValue
@@ -284,6 +299,7 @@ final class SettingsController: NSViewController {
     }
 
     func leavingPage() {
+        dismissMCPHelp()
         twoFactorVisible = false
         needsTelegramCheck = false
         pageVisit += 1
@@ -380,7 +396,12 @@ final class SettingsController: NSViewController {
                     "When off, AutoLogin can fill a verified password prompt while you work in another app.")
             ])
         case .integrations:
-            let server = NSStackView(views: [text("Local MCP server"), text("Starts when a client connects.", small: true)])
+            identify(mcpToolsInfo, as: "mcpToolsInfo")
+            mcpToolsInfo.isEnabled = !NativeCore.closing
+            let title = NSStackView(views: [text("Local MCP server"), mcpToolsInfo])
+            title.alignment = .centerY
+            title.spacing = 4
+            let server = NSStackView(views: [title, text("Starts when a client connects.", small: true)])
             server.orientation = .vertical
             server.alignment = .leading
             server.spacing = 4
@@ -456,6 +477,49 @@ final class SettingsController: NSViewController {
     override func viewDidLayout() {
         super.viewDidLayout()
         updateSize()
+        positionMCPHelp()
+    }
+
+    private func toggleMCPHelp() {
+        if mcpHelpBubble != nil { dismissMCPHelp(); return }
+        guard section == .integrations, isCurrent(mcpToolsInfo),
+              let window = view.window, !view.isHiddenOrHasHiddenAncestor else { return }
+        let bubble = NativeHelpPopover(title: "What to ask your AI assistant", help: mcpToolsInfo.help, identifier: "mcpToolsHelp")
+        view.addSubview(bubble)
+        mcpHelpBubble = bubble
+        mcpToolsInfo.showingHelp = true
+        positionMCPHelp()
+        NotificationCenter.default.addObserver(self, selector: #selector(positionMCPHelp),
+            name: NSView.boundsDidChangeNotification, object: scroll.contentView)
+        NotificationCenter.default.addObserver(self, selector: #selector(dismissMCPHelp),
+            name: NSWindow.didResignKeyNotification, object: window)
+        mcpHelpEvents = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown, .otherMouseDown, .keyDown]) {
+            [weak self] event in
+            guard let self, let bubble = self.mcpHelpBubble, event.window === self.view.window else { return event }
+            if event.type == .keyDown {
+                if event.keyCode == 53 { self.dismissMCPHelp(); return nil }
+            } else if !bubble.bounds.contains(bubble.convert(event.locationInWindow, from: nil))
+                        && !self.mcpToolsInfo.bounds.contains(self.mcpToolsInfo.convert(event.locationInWindow, from: nil)) {
+                self.dismissMCPHelp()
+            }
+            return event
+        }
+    }
+
+    @objc private func positionMCPHelp() {
+        guard let bubble = mcpHelpBubble else { return }
+        bubble.position(nextTo: mcpToolsInfo, in: view)
+    }
+
+    @objc private func dismissMCPHelp() {
+        guard let bubble = mcpHelpBubble else { return }
+        if let mcpHelpEvents { NSEvent.removeMonitor(mcpHelpEvents) }
+        mcpHelpEvents = nil
+        NotificationCenter.default.removeObserver(self, name: NSView.boundsDidChangeNotification, object: scroll.contentView)
+        NotificationCenter.default.removeObserver(self, name: NSWindow.didResignKeyNotification, object: nil)
+        bubble.removeFromSuperview()
+        mcpHelpBubble = nil
+        mcpToolsInfo.showingHelp = false
     }
 
     private func updateSize() {

@@ -1632,8 +1632,9 @@ impl LightweightSupervisor {
                 single_instance::LocalIpcCommand::McpStatus(_)
                     | single_instance::LocalIpcCommand::McpListAccounts(_)
                     | single_instance::LocalIpcCommand::McpEnter { .. }
+                    | single_instance::LocalIpcCommand::McpOpenVm { .. }
             ) {
-                let result = self.handle_mcp_command(peer_command.command);
+                let result = self.handle_mcp_command(peer_command.command.clone());
                 if let Err(error) = peer_command.reply_mcp(result) {
                     tracing::warn!(%error, "Could not deliver the local MCP response");
                 }
@@ -1651,7 +1652,9 @@ impl LightweightSupervisor {
                 }
                 continue;
             }
-            if !self.authorize_local_ipc_command(peer_command.command, peer_command.peer_pid) {
+            if !self
+                .authorize_local_ipc_command(peer_command.command.clone(), peer_command.peer_pid)
+            {
                 tracing::warn!(
                     peer_pid = peer_command.peer_pid,
                     "Rejected privileged local IPC command from unauthorized peer"
@@ -1688,7 +1691,7 @@ impl LightweightSupervisor {
                 continue;
             }
 
-            if !self.handle_authorized_local_ipc_command(peer_command.command) {
+            if !self.handle_authorized_local_ipc_command(peer_command.command.clone()) {
                 tracing::warn!(
                     peer_pid = peer_command.peer_pid,
                     "Authorized local IPC command could not be committed"
@@ -1722,7 +1725,8 @@ impl LightweightSupervisor {
             #[cfg(target_os = "macos")]
             single_instance::LocalIpcCommand::McpStatus(_)
             | single_instance::LocalIpcCommand::McpListAccounts(_)
-            | single_instance::LocalIpcCommand::McpEnter { .. } => false,
+            | single_instance::LocalIpcCommand::McpEnter { .. }
+            | single_instance::LocalIpcCommand::McpOpenVm { .. } => false,
             single_instance::LocalIpcCommand::Activate => self.handle_activation_request(),
             #[cfg(target_os = "macos")]
             single_instance::LocalIpcCommand::CheckForUpdates => {
@@ -3537,7 +3541,8 @@ fn local_ipc_command_authorized(
         #[cfg(target_os = "macos")]
         single_instance::LocalIpcCommand::McpStatus(_)
         | single_instance::LocalIpcCommand::McpListAccounts(_)
-        | single_instance::LocalIpcCommand::McpEnter { .. } => false,
+        | single_instance::LocalIpcCommand::McpEnter { .. }
+        | single_instance::LocalIpcCommand::McpOpenVm { .. } => false,
         single_instance::LocalIpcCommand::Activate => true,
         #[cfg(target_os = "macos")]
         single_instance::LocalIpcCommand::CheckForUpdates => true,
@@ -5177,19 +5182,19 @@ mod tests {
 
         for command in [BeginVmWindowCapture { token: first }, remember(first)] {
             assert!(super::local_ipc_command_authorized(
-                command,
+                command.clone(),
                 std::process::id(),
                 None,
                 false
             ));
             assert!(super::local_ipc_command_authorized(
-                command,
+                command.clone(),
                 42,
                 Some(42),
                 true
             ));
             assert!(!super::local_ipc_command_authorized(
-                command,
+                command.clone(),
                 42,
                 Some(42),
                 false

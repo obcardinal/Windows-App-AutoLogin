@@ -49,9 +49,11 @@ When a new remote desktop connects, AutoLogin closes the Windows App device list
 
 ### Open a desktop from an AI client
 
-On macOS, ask a connected AI client to open a linked desktop by company name. For example, if the account is with the fictional company Contoso, ask “Open Contoso.”
+On macOS, ask a connected AI client to open a linked desktop by company name. For example, if the account is with the fictional company Contoso, ask “Open the Contoso VM.”
 
-The client looks up your available accounts and matches the company name to an email domain. If one account matches, it can open that desktop just like **Enter** in Accounts. If several match, tell the client which one you mean. You can also ask “Which Windows App accounts can I open?” to see the list.
+The client calls `open_vm` with the company name. AutoLogin looks for it in the email domain of each enabled account with a linked desktop. If one account matches, AutoLogin starts **Enter** in that same call. If several match, the client can show you the matching accounts and ask which to open. You can also ask “Which Windows App accounts can I open?” to see the list.
+
+After accepting a launch, AutoLogin asks AI clients with desktop access to wait through two-factor sign-in and continue the task when the requested VM is unlocked. If the challenge closes, the client checks the VM. It reports a 2FA failure only after a confirmed denial or expiry while the VM is still signed out.
 
 Keep AutoLogin running. On launch it registers its local MCP server for installed **Claude Code**, **Codex**, **Cursor**, **Hermes**, and **T3 Code** clients. Each integration is enabled by default. **Settings → Integrations** shows the clients AutoLogin found. Open this section after installing another client to connect it.
 
@@ -61,7 +63,7 @@ Keep AutoLogin running. On launch it registers its local MCP server for installe
 
 If the client asks you to enable the server or approve a tool call, use its built-in controls. For another client that accepts `mcpServers` JSON, click the copy icon beside **Local MCP server** in **Settings → Integrations**.
 
-The client uses `list_accounts` to get the email and ID of each enabled account with a linked desktop, then calls `enter_account` with the selected ID. Passwords and two-factor codes stay out of MCP responses. Turning off a client stops its tool calls, including from existing sessions. A shared profile keeps its registration while another enabled client needs it.
+Clients can use `list_accounts` to show available accounts and `enter_account` to open a desktop by its selected account ID. Passwords and two-factor codes stay out of MCP responses. Turning off a client stops its tool calls, including from existing sessions. A shared profile keeps its registration while another enabled client needs it.
 
 ### Reconnect to a locked desktop
 

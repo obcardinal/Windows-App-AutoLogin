@@ -3043,7 +3043,7 @@ fn account_editor_contents(
                 "Move mouse in VM",
                 "Move the pointer in the selected VM every 4 minutes.",
                 |ui| {
-                    account_info_button(
+                    info_button(
                         ui,
                         "Move mouse in VM",
                         VM_MOUSE_HELP,
@@ -3072,7 +3072,7 @@ fn account_editor_contents(
             "Use iPhone",
             "Use the iPhone selected in Settings for this account.",
             |ui| {
-                account_info_button(
+                info_button(
                     ui,
                     "Use iPhone",
                     ACCOUNT_2FA_HELP,
@@ -3149,7 +3149,12 @@ fn account_editor_fields(
 }
 
 #[cfg(target_os = "macos")]
-fn account_info_button(ui: &mut egui::Ui, title: &str, summary: &str, sections: &[(&str, &str)]) {
+pub(super) fn info_button(
+    ui: &mut egui::Ui,
+    title: &str,
+    summary: &str,
+    sections: &[(&str, &str)],
+) {
     let label = format!("About {title}");
     let icon = theme::toolbar_icon(egui::include_image!("../../assets/icons/info.svg"))
         .alt_text(&label)
@@ -3272,7 +3277,7 @@ fn show_locked_vm_reconnect(
             label,
             hint,
             |ui| {
-                account_info_button(
+                info_button(
                     ui,
                     label,
                     RECONNECT_HELP,
@@ -3366,7 +3371,7 @@ fn show_device_target_field(
         } else {
             "With multiple accounts, the address identifies the locked desktop."
         };
-        account_info_button(
+        info_button(
             ui,
             "VM device",
             "Enter and your shortcut open this desktop.",

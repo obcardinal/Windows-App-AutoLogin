@@ -10,5 +10,5 @@ history="$repo/target/debug/examples"
 xcrun clang -fobjc-arc -c "$ui/Password.m" -o "$stage/password.o"
 xcrun swiftc "$stage/password.o" -import-objc-header "$ui/NativeCore.h" \
     -L "$history" -lnative_email_history -Xlinker -rpath -Xlinker "$history" \
-    "$ui/NativeCore.swift" "$ui/NativeControls.swift" "$ui/NativeChoicePopup.swift" "$ui/NativeTheme.swift" "$ui/NativeLabelSelection.swift" "$ui/Accounts.swift" "$repo"/tests/native_accounts/*.swift -o "$stage/test-accounts"
+    "$ui/NativeCore.swift" "$ui/NativeControls.swift" "$ui/NativeHelp.swift" "$ui/NativeChoicePopup.swift" "$ui/NativeTheme.swift" "$ui/NativeLabelSelection.swift" "$ui/Accounts.swift" "$repo"/tests/native_accounts/*.swift -o "$stage/test-accounts"
 "$stage/test-accounts"

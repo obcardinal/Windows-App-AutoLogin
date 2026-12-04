@@ -629,6 +629,44 @@ class NativeActionButton: NativeClickButton {
     }
 }
 
+class IconButton: NativeActionButton {
+    private var tracking: NSTrackingArea?
+    var execute: (() -> Void)?
+
+    init(symbol: String, help: String, action: (() -> Void)? = nil) {
+        super.init(frame: .zero)
+        title = ""
+        image = NativeTheme.icon(symbol, size: 16)
+        imagePosition = .imageOnly
+        isBordered = false
+        imageScaling = .scaleProportionallyDown
+        toolTip = help
+        setNativeAccessibilityLabel(help)
+        contentTintColor = NativeTheme.muted
+        target = self
+        self.action = #selector(pressed)
+        wantsLayer = true
+        layer?.cornerRadius = 6
+        execute = action
+    }
+
+    required init?(coder: NSCoder) { fatalError("init(coder:) is unavailable") }
+    @objc private func pressed() { if isEnabled && window != nil { execute?() } }
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let tracking { removeTrackingArea(tracking) }
+        let area = NSTrackingArea(rect: .zero,
+            options: [.activeInKeyWindow, .mouseEnteredAndExited, .inVisibleRect],
+            owner: self, userInfo: nil)
+        addTrackingArea(area)
+        tracking = area
+    }
+    override func mouseEntered(with event: NSEvent) {
+        if isEnabled { layer?.backgroundColor = NativeTheme.surface.cgColor }
+    }
+    override func mouseExited(with event: NSEvent) { layer?.backgroundColor = nil }
+}
+
 class NativeNavigationControl: NSSegmentedControl {
     private var click = NativePointerClick()
     private var hoverTracking: NSTrackingArea?
