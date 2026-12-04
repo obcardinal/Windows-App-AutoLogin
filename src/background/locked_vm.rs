@@ -1,7 +1,7 @@
 mod recognition;
 
 use super::{log_event, WorkerActivityTracker, WorkerEvent, WorkerPauseLatch};
-use crate::macos_ax::{locked_session, SessionPresentation};
+use crate::macos_ax::{locked_session, ReconnectDesktop, SessionPresentation};
 use crate::macos_lock_screen::{self, LockScreenObservation};
 use crate::models::{Account, LogLevel};
 use crate::monitor::MacosMonitorSnapshot;
@@ -15,6 +15,7 @@ use tokio::sync::{mpsc::Sender, Semaphore};
 const RETURN_WINDOW: Duration = Duration::from_secs(12);
 const SCAN_INTERVAL: Duration = Duration::from_secs(2);
 const FOREGROUND_RECHECK_INTERVAL: Duration = Duration::from_secs(12);
+const WINDOWED_SCAN_INTERVAL: Duration = Duration::from_secs(12);
 const RECONNECT_COOLDOWN: Duration = Duration::from_secs(90);
 const HID_SYSTEM_STATE: i32 = 1;
 const LEFT_MOUSE_DOWN: u32 = 1;
@@ -148,6 +149,8 @@ enum AttemptTarget {
 #[derive(Default)]
 pub(super) struct ReturnMonitor {
     visit: ReturnWindow,
+    last_windowed_scan: Option<Instant>,
+    last_windowed_id: Option<u32>,
     attempted: Arc<Mutex<HashMap<AttemptTarget, Instant>>>,
     recognition: Option<RecognitionMaintenance>,
     warmup_started: bool,
@@ -196,6 +199,17 @@ impl ReturnMonitor {
 
     pub(super) fn reset_focus(&mut self) {
         self.visit = ReturnWindow::default();
+        self.last_windowed_scan = None;
+        self.last_windowed_id = None;
+    }
+
+    pub(super) fn windowed_scan_due(&self, now: Instant) -> bool {
+        self.recognition
+            .as_ref()
+            .is_some_and(|r| !r.waiting_for_rescan())
+            && self
+                .last_windowed_scan
+                .is_none_or(|last| now.duration_since(last) >= WINDOWED_SCAN_INTERVAL)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -239,13 +253,29 @@ impl ReturnMonitor {
             due,
             "Checking the focused Windows desktop"
         );
-        if !due {
-            return false;
+        let windowed = next_windowed_desktop(snapshot, accounts, self.last_windowed_id);
+        if snapshot.windowed_desktops.is_some() && windowed.is_none() {
+            self.last_windowed_scan = Some(now);
         }
-        let Some((requested_pid, requested_title, _)) = linked_target else {
-            return false;
-        };
+        // A slow foreground recognition must still leave a turn for a background VM.
+        let foreground = linked_target.filter(|_| {
+            due && (windowed.is_none() || self.visit.last_scan <= self.last_windowed_scan)
+        });
+        let (requested_pid, requested_title, presentation, background) =
+            if let Some((pid, title, presentation)) = foreground {
+                (pid, title, presentation, false)
+            } else if let Some(desktop) = windowed {
+                (
+                    desktop.process_id,
+                    desktop.title.as_str(),
+                    Some(desktop.presentation),
+                    true,
+                )
+            } else {
+                return false;
+            };
         if !macos_lock_screen::screen_recording_allowed() {
+            self.last_windowed_scan = Some(now);
             tracing::debug!("Skipping locked desktop recognition because Screen Recording access is unavailable");
             return false;
         }
@@ -255,7 +285,12 @@ impl ReturnMonitor {
         let Some(activity_guard) = activity.begin_attempt() else {
             return false;
         };
-        self.visit.scanned(now);
+        if background {
+            self.last_windowed_scan = Some(now);
+            self.last_windowed_id = presentation.map(|p| p.window_id);
+        } else {
+            self.visit.scanned(now);
+        }
         let accounts = accounts.to_vec();
         let requested_title = requested_title.to_owned();
         let attempts = self.attempted.clone();
@@ -274,16 +309,15 @@ impl ReturnMonitor {
                 requested_pid,
                 &requested_title,
                 presentation.map(|p| p.window_id),
+                background,
             ) {
                 Ok(Some(session)) => session,
                 Ok(None) => {
-                    tracing::debug!(
-                        "The focused desktop does not match an enabled reconnect account"
-                    );
+                    tracing::debug!("The desktop does not match an enabled reconnect account");
                     return;
                 }
                 Err(err) => {
-                    tracing::debug!(reason = %err, "Could not identify the focused desktop");
+                    tracing::debug!(reason = %err, "Could not identify the desktop");
                     return;
                 }
             };
@@ -306,19 +340,8 @@ impl ReturnMonitor {
             if cancelled() {
                 return;
             }
-            // Preserve account indices for the independent session-binding check.
-            // A disabled duplicate must not mask the enabled account's login.
-            let usernames: Vec<_> = accounts
-                .iter()
-                .map(|account| {
-                    if account.locked_vm_reconnect_enabled() {
-                        account.username.as_str()
-                    } else {
-                        ""
-                    }
-                })
-                .collect();
-            let observation = macos_lock_screen::observe(probe.pid, probe.window_id, &usernames);
+            let observation =
+                probe.observe_lock_screen(&locked_session::reconnect_usernames(&accounts));
             let visible_account = match observation {
                 LockScreenObservation::Password => None,
                 LockScreenObservation::AccountPassword(index) => Some(&accounts[index].id),
@@ -336,8 +359,12 @@ impl ReturnMonitor {
             };
             tracing::debug!(
                 recognition_ms = detection_started.elapsed().as_millis(),
+                background,
                 "Recognized locked desktop"
             );
+            let Ok(_launch_lock) = crate::single_instance::acquire_desktop_launch_lock() else {
+                return;
+            };
             // A Space transition can interrupt preflight while the original
             // VM stays connected. Briefly debounce those checks. The long
             // cooldown starts only when Windows App receives a close action.
@@ -347,7 +374,11 @@ impl ReturnMonitor {
             deadlines.insert(window_key, Instant::now() + RETURN_WINDOW);
             drop(deadlines);
             macos_lock_screen::log_reconnect(c"Password screen recognized");
-            let session = match probe.identify_locked(&accounts, &cancelled) {
+            let session = match probe.identify_locked(
+                &accounts,
+                visible_account.map(String::as_str),
+                &cancelled,
+            ) {
                 Ok(Some(session)) => session,
                 Ok(None) => {
                     macos_lock_screen::log_reconnect(c"No unique account for this connection");
@@ -439,6 +470,42 @@ fn reconnect_target(
     Some((pid, &desktop.title, Some(desktop.presentation)))
 }
 
+fn next_windowed_desktop<'a>(
+    snapshot: &'a MacosMonitorSnapshot,
+    accounts: &[Account],
+    last_id: Option<u32>,
+) -> Option<&'a ReconnectDesktop> {
+    if !snapshot.process_found
+        || snapshot.target_frontmost.is_none()
+        || snapshot.prompt_candidate_count != 0
+        || snapshot.selected_prompt_present
+    {
+        return None;
+    }
+    let pid = snapshot.target_process_id?;
+    let focused = reconnect_target(snapshot);
+    snapshot
+        .windowed_desktops
+        .as_deref()?
+        .iter()
+        .filter(|desktop| {
+            desktop.process_id == pid
+                && desktop.presentation.window_id != 0
+                && desktop.presentation.fullscreen == Some(false)
+                && !focused.is_some_and(|(_, title, presentation)| {
+                    presentation.map_or(title == desktop.title, |p| {
+                        p.window_id == desktop.presentation.window_id
+                    })
+                })
+                && locked_session::should_probe(accounts, &desktop.title, true)
+        })
+        // Continue after the previous window even when AX changes enumeration order.
+        .min_by_key(|desktop| {
+            let id = desktop.presentation.window_id;
+            (last_id.is_some_and(|last| id <= last), id)
+        })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -469,7 +536,7 @@ mod tests {
     }
 
     #[test]
-    fn losing_focus_stops_checks_until_return_even_if_idle() {
+    fn focused_scan_burst_stops_on_focus_loss_and_resumes_on_return() {
         let start = Instant::now();
         let vm = Some((12, "VM", None));
         let mut visit = ReturnWindow::default();
@@ -503,6 +570,7 @@ mod tests {
             target_frontmost: Some(false),
             target_window_observed: true,
             session_presentation: None,
+            windowed_desktops: None,
             split_focus_desktop: Some(crate::macos_ax::ReconnectDesktop {
                 process_id: 12,
                 title: "VM".into(),
@@ -529,42 +597,79 @@ mod tests {
     }
 
     #[test]
-    fn visible_background_vm_is_excluded_from_reconnect() {
-        let snapshot = MacosMonitorSnapshot {
+    fn windowed_scan_interval_runs_only_while_reconnect_is_enabled() {
+        let start = Instant::now();
+        let mut monitor = ReturnMonitor::default();
+        assert!(!monitor.windowed_scan_due(start));
+        monitor.recognition = Some(RecognitionMaintenance::default());
+        assert!(monitor.windowed_scan_due(start));
+        monitor.last_windowed_scan = Some(start);
+        assert!(!monitor.windowed_scan_due(start + SCAN_INTERVAL));
+        assert!(monitor.windowed_scan_due(start + WINDOWED_SCAN_INTERVAL));
+        monitor.recognition = None;
+        assert!(!monitor.windowed_scan_due(start + WINDOWED_SCAN_INTERVAL));
+    }
+
+    #[test]
+    fn windowed_scans_rotate_over_linked_background_windows_and_yield_to_prompts() {
+        let desktop = |pid, id, fullscreen, title: &str| ReconnectDesktop {
+            process_id: pid,
+            title: title.into(),
+            presentation: SessionPresentation {
+                window_id: id,
+                fullscreen,
+            },
+        };
+        let windows = vec![
+            desktop(12, 14, Some(false), "A"),
+            desktop(12, 8, Some(false), "B"),
+            desktop(12, 3, Some(true), "C"),
+            desktop(12, 4, None, "D"),
+            desktop(13, 5, Some(false), "E"),
+            desktop(12, 6, Some(false), "Unlinked"),
+        ];
+        let accounts: Vec<_> = ["A", "B", "C", "D", "E"]
+            .into_iter()
+            .map(|title| {
+                let mut account = Account::new("user@example.test");
+                account.vm_target = title.into();
+                account.vm_device_id = "open-window".into();
+                account.has_saved_password = true;
+                account
+            })
+            .collect();
+        let mut snapshot = MacosMonitorSnapshot {
             process_found: true,
             target_process_id: Some(12),
-            target_window_title: Some("VM".into()),
+            target_window_title: Some("A".into()),
             target_frontmost: Some(false),
             target_window_observed: true,
-            session_presentation: Some(SessionPresentation {
-                window_id: 5,
-                fullscreen: Some(false),
-            }),
+            session_presentation: None,
             split_focus_desktop: None,
+            windowed_desktops: Some(windows),
             selected_prompt_present: false,
             prompt_candidate_count: 0,
         };
-        let mut account = Account::new("user@example.test");
-        account.vm_target = "VM".into();
-        account.vm_device_id = "open-window".into();
-        account.has_saved_password = true;
-        let mut monitor = ReturnMonitor {
-            recognition: Some(RecognitionMaintenance::default()),
-            ..Default::default()
+        let next = |snapshot: &MacosMonitorSnapshot, last| {
+            next_windowed_desktop(snapshot, &accounts, last).map(|w| w.presentation.window_id)
         };
-        monitor.visit.focused = Some((12, "VM".into()));
-        let (events, _) = tokio::sync::mpsc::channel(1);
-        assert!(!monitor.poll(
-            Some(&snapshot),
-            &[account],
-            &Arc::new(Semaphore::new(0)),
-            &WorkerActivityTracker::default(),
-            &crate::background::WorkerInvalidator::new().pause_latch(),
-            0,
-            &events,
-        ));
-        assert!(monitor.visit.focused.is_none());
-        assert!(monitor.visit.last_scan.is_none());
+        assert_eq!(next(&snapshot, None), Some(8));
+        assert_eq!(next(&snapshot, Some(8)), Some(14));
+        assert_eq!(next(&snapshot, Some(14)), Some(8));
+        snapshot.target_frontmost = Some(true);
+        snapshot.session_presentation = Some(SessionPresentation {
+            window_id: 14,
+            fullscreen: Some(false),
+        });
+        assert_eq!(next(&snapshot, Some(8)), Some(8));
+        snapshot.prompt_candidate_count = 1;
+        assert_eq!(next(&snapshot, None), None);
+        snapshot.prompt_candidate_count = 0;
+        snapshot.selected_prompt_present = true;
+        assert_eq!(next(&snapshot, None), None);
+        snapshot.selected_prompt_present = false;
+        snapshot.target_frontmost = None;
+        assert_eq!(next(&snapshot, None), None);
     }
 
     #[test]

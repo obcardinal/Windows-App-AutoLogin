@@ -119,16 +119,112 @@ static bool emptyRelationship(AXUIElementRef element, CFStringRef key) {
     return error == kAXErrorSuccess && [objects isKindOfClass:NSArray.class] && [objects count] == 0;
 }
 
-static bool readWindowGuestViewport(pid_t pid, CGWindowID expected, AXUIElementRef window, GuestViewport *result) {
+// NSAccessibility exposes scroll bars as individual elements and scroll contents as
+// arrays. Distinguish an absent optional relationship from an AX messaging failure.
+static NSArray *relatedElements(AXUIElementRef element, CFStringRef key) {
+    CFTypeRef value = NULL;
+    AXError error = AXUIElementCopyAttributeValue(element, key, &value);
+    id result = CFBridgingRelease(value);
+    if (error == kAXErrorAttributeUnsupported || error == kAXErrorNoValue) return @[];
+    if (error != kAXErrorSuccess || !result) return nil;
+    if (CFGetTypeID((__bridge CFTypeRef)result) == AXUIElementGetTypeID()) return @[result];
+    return [result isKindOfClass:NSArray.class] && [result count] <= 32 ? result : nil;
+}
+
+// All frames use AX global points. Document bounds may extend well past the current
+// scroll position. Exclude both normal and overlay scroll bars from the visible area.
+CGRect waal_visible_scroll_viewport(CGRect window, CGRect scroll, CGRect document,
+                                    CGRect horizontalBar, CGRect verticalBar) {
+    if (!validRect(window) || !validRect(scroll)) return CGRectNull;
+    CGRect visible = CGRectIntersection(window, scroll);
+    if (!validRect(visible)) return CGRectNull;
+    if (!CGRectIsNull(horizontalBar) && CGRectIntersectsRect(visible, horizontalBar)) {
+        double top = CGRectGetMinY(visible), bottom = CGRectGetMaxY(visible);
+        if (CGRectGetMidY(horizontalBar) < CGRectGetMidY(visible)) top = CGRectGetMaxY(horizontalBar);
+        else bottom = CGRectGetMinY(horizontalBar);
+        if (bottom <= top) return CGRectNull;
+        visible.origin.y = top;
+        visible.size.height = bottom - top;
+    }
+    if (!CGRectIsNull(verticalBar) && CGRectIntersectsRect(visible, verticalBar)) {
+        double left = CGRectGetMinX(visible), right = CGRectGetMaxX(visible);
+        if (CGRectGetMidX(verticalBar) < CGRectGetMidX(visible)) left = CGRectGetMaxX(verticalBar);
+        else right = CGRectGetMinX(verticalBar);
+        if (right <= left) return CGRectNull;
+        visible.origin.x = left;
+        visible.size.width = right - left;
+    }
+    if (!CGRectIsNull(document)) visible = CGRectIntersection(visible, document);
+    return validRect(visible) && visible.size.width >= 2 && visible.size.height >= 2 ? visible : CGRectNull;
+}
+
+// Recognition verifies Windows controls in the guest's true bottom-right corner.
+// The visible portion of a larger, scrolled desktop cannot establish that geometry.
+CGRect waal_complete_scroll_viewport(CGRect visible, CGRect scroll, CGRect document, CGSize canvas) {
+    CGRect full = CGRectIsNull(document) ? scroll : document;
+    return validRect(full) && validRect(visible) && CGSizeEqualToSize(full.size, canvas) &&
+           CGRectContainsRect(visible, full) ? full : CGRectNull;
+}
+
+static CGRect windowedScrollViewport(AXUIElementRef area, pid_t pid, CGRect window, CGRect frame, bool forMouse) {
+    NSMutableOrderedSet *elements = [NSMutableOrderedSet orderedSet];
+    CGRect horizontal = CGRectNull, vertical = CGRectNull, document = CGRectNull;
+    for (NSString *key in @[(id)kAXChildrenAttribute, (id)kAXContentsAttribute,
+                            (id)kAXHorizontalScrollBarAttribute, (id)kAXVerticalScrollBarAttribute]) {
+        NSArray *items = relatedElements(area, (__bridge CFStringRef)key);
+        if (!items) return CGRectNull;
+        [elements addObjectsFromArray:items];
+    }
+    for (id item in elements) {
+        AXUIElementRef child = (__bridge AXUIElementRef)item;
+        pid_t owner;
+        if (CFGetTypeID((__bridge CFTypeRef)item) != AXUIElementGetTypeID() ||
+            AXUIElementGetPid(child, &owner) != kAXErrorSuccess || owner != pid) return CGRectNull;
+        if ([axValue(child, CFSTR("AXHidden")) isEqual:@YES]) continue;
+        id role = axValue(child, kAXRoleAttribute);
+        CGRect bounds;
+        if ([role isEqual:@"AXScrollBar"]) {
+            if (!axGeometry(child, kAXSizeAttribute, kAXValueCGSizeType, &bounds.size)) return CGRectNull;
+            if (!isfinite(bounds.size.width) || !isfinite(bounds.size.height) ||
+                bounds.size.width < 0 || bounds.size.height < 0) return CGRectNull;
+            if (!bounds.size.width || !bounds.size.height) continue;
+            if (!axGeometry(child, kAXPositionAttribute, kAXValueCGPointType, &bounds.origin) ||
+                !validRect(bounds)) return CGRectNull;
+            id orientation = axValue(child, kAXOrientationAttribute);
+            if ([orientation isEqual:@"AXHorizontalOrientation"] && CGRectIsNull(horizontal)) horizontal = bounds;
+            else if ([orientation isEqual:@"AXVerticalOrientation"] && CGRectIsNull(vertical)) vertical = bounds;
+            else return CGRectNull;
+        } else if (CGRectIsNull(document) && ([role isEqual:@"AXImage"] || [role isEqual:@"AXGroup"] ||
+                   [role isEqual:@"AXUnknown"]) && emptyRelationship(child, kAXChildrenAttribute) &&
+                   (forMouse || emptyRelationship(child, kAXContentsAttribute)) &&
+                   axBounds(child, &bounds)) {
+            document = bounds;
+        } else {
+            return CGRectNull;
+        }
+    }
+    CGRect visible = waal_visible_scroll_viewport(window, frame, document, horizontal, vertical);
+    if (forMouse || CGRectIsNull(visible)) return visible;
+    CGSize canvas;
+    if (!axGeometry(area, CFSTR("AXContentSize"), kAXValueCGSizeType, &canvas)) return CGRectNull;
+    return waal_complete_scroll_viewport(visible, frame, document, canvas);
+}
+
+static bool isWindow(pid_t pid, CGWindowID expected, AXUIElementRef window) {
     typedef AXError (*GetWindowID)(AXUIElementRef, CGWindowID *);
     static GetWindowID getWindowID;
     static dispatch_once_t once;
     dispatch_once(&once, ^{ getWindowID = (GetWindowID)dlsym(RTLD_DEFAULT, "_AXUIElementGetWindow"); });
-    if (!getWindowID || !window) return false;
     CGWindowID wid = 0;
     pid_t owner = 0;
-    if (AXUIElementGetPid(window, &owner) != kAXErrorSuccess || owner != pid ||
-        getWindowID(window, &wid) != kAXErrorSuccess || wid != expected ||
+    return getWindowID && window && expected && pid > 0 &&
+           AXUIElementGetPid(window, &owner) == kAXErrorSuccess && owner == pid &&
+           getWindowID(window, &wid) == kAXErrorSuccess && wid == expected;
+}
+
+static bool readWindowLayout(pid_t pid, CGWindowID expected, AXUIElementRef window, bool forMouse, GuestViewport *result) {
+    pid_t owner = 0;
+    if (!isWindow(pid, expected, window) ||
         ![axValue(window, kAXRoleAttribute) isEqual:@"AXWindow"] ||
         ![axValue(window, kAXMinimizedAttribute) isEqual:@NO] ||
         !emptyRelationship(window, CFSTR("AXSheets")) || !axBounds(window, &result->window))
@@ -136,7 +232,8 @@ static bool readWindowGuestViewport(pid_t pid, CGWindowID expected, AXUIElementR
     NSArray *children = axValue(window, kAXChildrenAttribute);
     if (![children isKindOfClass:NSArray.class] || children.count > 32) return false;
     CGRect viewport = CGRectNull;
-    bool fullscreen = [axValue(window, CFSTR("AXFullScreen")) isEqual:@YES];
+    id fullScreenValue = axValue(window, CFSTR("AXFullScreen"));
+    bool fullscreen = [fullScreenValue isEqual:@YES];
     CGRect chrome = CGRectNull;
     for (id child in children) {
         if (CFGetTypeID((__bridge CFTypeRef)child) != AXUIElementGetTypeID()) return false;
@@ -147,15 +244,20 @@ static bool readWindowGuestViewport(pid_t pid, CGWindowID expected, AXUIElementR
         CGRect frame;
         if (!axBounds(node, &frame)) return false;
         if ([role isEqual:@"AXScrollArea"]) {
-            CGSize canvas;
-            if (!CGRectIsNull(viewport) ||
-                !axGeometry(node, CFSTR("AXContentSize"), kAXValueCGSizeType, &canvas) ||
-                !CGSizeEqualToSize(canvas, frame.size) ||
-                !emptyRelationship(node, kAXHorizontalScrollBarAttribute) ||
-                !emptyRelationship(node, kAXVerticalScrollBarAttribute) ||
-                !emptyRelationship(node, kAXChildrenAttribute) ||
-                !emptyRelationship(node, kAXContentsAttribute)) return false;
-            viewport = frame;
+            if (!CGRectIsNull(viewport)) return false;
+            if ([fullScreenValue isEqual:@NO]) {
+                viewport = windowedScrollViewport(node, pid, result->window, frame, forMouse);
+                if (CGRectIsNull(viewport)) return false;
+            } else {
+                CGSize canvas;
+                if (!axGeometry(node, CFSTR("AXContentSize"), kAXValueCGSizeType, &canvas) ||
+                    !CGSizeEqualToSize(canvas, frame.size) ||
+                    !emptyRelationship(node, kAXHorizontalScrollBarAttribute) ||
+                    !emptyRelationship(node, kAXVerticalScrollBarAttribute) ||
+                    !emptyRelationship(node, kAXChildrenAttribute) ||
+                    !emptyRelationship(node, kAXContentsAttribute)) return false;
+                viewport = frame;
+            }
         } else if (fullscreen && [role isEqual:@"AXStaticText"] &&
                    [axValue(window, kAXTitleUIElementAttribute) isEqual:child] &&
                    [axValue(window, kAXTitleAttribute) isEqual:axValue(node, kAXValueAttribute)] &&
@@ -180,25 +282,41 @@ static bool readWindowGuestViewport(pid_t pid, CGWindowID expected, AXUIElementR
     return true;
 }
 
+static bool readWindowGuestViewport(pid_t pid, CGWindowID expected, AXUIElementRef window, GuestViewport *result) {
+    return readWindowLayout(pid, expected, window, false, result);
+}
+
 // Passive geometry lookup for a previously identified desktop, including a
 // background Space. This never changes focus or captures the screen.
 bool waal_background_guest_viewport(AXUIElementRef window, pid_t pid, CGWindowID expected, CGRect *viewport) {
     @autoreleasepool {
         GuestViewport layout;
-        if (!viewport || !readWindowGuestViewport(pid, expected, window, &layout)) return false;
+        if (!viewport || !readWindowLayout(pid, expected, window, true, &layout)) return false;
         *viewport = layout.viewport;
         return true;
     }
 }
 
-static bool readGuestViewport(pid_t pid, CGWindowID expected, GuestViewport *result) {
-    if (!isFrontmost(pid)) return false;
-    id app = CFBridgingRelease(AXUIElementCreateApplication(pid));
-    if (!app) return false;
-    AXUIElementSetMessagingTimeout((__bridge AXUIElementRef)app, 0.25);
-    id focused = axValue((__bridge AXUIElementRef)app, kAXFocusedWindowAttribute);
-    if (!focused || CFGetTypeID((__bridge CFTypeRef)focused) != AXUIElementGetTypeID()) return false;
-    return readWindowGuestViewport(pid, expected, (__bridge AXUIElementRef)focused, result);
+bool waal_windowed_visible(pid_t pid, CGWindowID expected, AXUIElementRef window) {
+    @autoreleasepool {
+        // Unknown presentation, a minimized window or a different Space is ineligible.
+        // Occlusion by another application's windows is fine: the filter captures only this window.
+        if (!isWindow(pid, expected, window) || ![axValue(window, CFSTR("AXFullScreen")) isEqual:@NO] ||
+            ![axValue(window, kAXMinimizedAttribute) isEqual:@NO]) return false;
+        NSArray *windows = CFBridgingRelease(CGWindowListCopyWindowInfo(
+            kCGWindowListOptionIncludingWindow, expected));
+        if (windows.count != 1) return false;
+        NSDictionary *entry = windows.firstObject;
+        return [entry[(id)kCGWindowIsOnscreen] isEqual:@YES] &&
+               [entry[(id)kCGWindowNumber] isEqual:@(expected)] &&
+               [entry[(id)kCGWindowOwnerPID] isEqual:@(pid)] &&
+               [entry[(id)kCGWindowLayer] isEqual:@0];
+    }
+}
+
+static bool canObserveWindow(pid_t pid, CGWindowID expected, id app, id target, bool background) {
+    if (background) return waal_windowed_visible(pid, expected, (__bridge AXUIElementRef)target);
+    return isFrontmost(pid) && [target isEqual:axValue((__bridge AXUIElementRef)app, kAXFocusedWindowAttribute)];
 }
 
 // Keep at most one ScreenCaptureKit operation outstanding, including callbacks
@@ -240,7 +358,7 @@ static CGImageRef copyGuestPixels(CGImageRef image, GuestViewport layout, CGRect
 }
 
 API_AVAILABLE(macos(14.0))
-static id copyWindowImage(pid_t pid, CGWindowID windowID) {
+static id copyWindowImage(pid_t pid, CGWindowID windowID, id app, id target, bool background) {
     dispatch_semaphore_t gate = captureGate();
     if (dispatch_semaphore_wait(gate, DISPATCH_TIME_NOW) != 0) return nil;
 
@@ -261,8 +379,7 @@ static id copyWindowImage(pid_t pid, CGWindowID windowID) {
             }
             const CGSize size = window.frame.size;
             if (error || !window || !isfinite(size.width) || !isfinite(size.height) ||
-                size.width <= 0 || size.height <= 0 || dispatch_time(DISPATCH_TIME_NOW, 0) >= deadline ||
-                !isFrontmost(pid)) {
+                size.width <= 0 || size.height <= 0 || dispatch_time(DISPATCH_TIME_NOW, 0) >= deadline) {
                 dispatch_semaphore_signal(finished);
                 dispatch_semaphore_signal(gate);
                 return;
@@ -272,7 +389,8 @@ static id copyWindowImage(pid_t pid, CGWindowID windowID) {
             const CGRect contentRect = filter.contentRect;
             const CGSize output = waal_lock_capture_size(contentRect.size, filter.pointPixelScale);
             GuestViewport before;
-            if (CGSizeEqualToSize(output, CGSizeZero) || !readGuestViewport(pid, windowID, &before) ||
+            if (CGSizeEqualToSize(output, CGSizeZero) || !canObserveWindow(pid, windowID, app, target, background) ||
+                !readWindowGuestViewport(pid, windowID, (__bridge AXUIElementRef)target, &before) ||
                 !CGRectEqualToRect(before.window, window.frame) || dispatch_time(DISPATCH_TIME_NOW, 0) >= deadline) {
                 dispatch_semaphore_signal(finished);
                 dispatch_semaphore_signal(gate);
@@ -293,7 +411,8 @@ static id copyWindowImage(pid_t pid, CGWindowID windowID) {
                 GuestViewport after;
                 if (image && !captureError && CGImageGetWidth(image) == (size_t)output.width &&
                     CGImageGetHeight(image) == (size_t)output.height &&
-                    dispatch_time(DISPATCH_TIME_NOW, 0) < deadline && readGuestViewport(pid, windowID, &after) &&
+                    dispatch_time(DISPATCH_TIME_NOW, 0) < deadline && canObserveWindow(pid, windowID, app, target, background) &&
+                    readWindowGuestViewport(pid, windowID, (__bridge AXUIElementRef)target, &after) &&
                     CGRectEqualToRect(before.window, after.window) && CGRectEqualToRect(before.viewport, after.viewport) &&
                     dispatch_time(DISPATCH_TIME_NOW, 0) < deadline)
                     captured = CFBridgingRelease(copyGuestPixels(image, before, contentRect));
@@ -876,15 +995,20 @@ bool waal_recognize_lock_frame(CGImageRef source, WaalTextVisitor visitor, void 
     return frameStatus(source, visitor, context) == 1;
 }
 
-int waal_observe_lock_screen(pid_t pid, uint32_t windowID, WaalTextVisitor visitor, void *context) {
+int waal_observe_lock_screen(pid_t pid, uint32_t windowID, AXUIElementRef window, bool background,
+                             WaalTextVisitor visitor, void *context) {
     @autoreleasepool {
-        if (!visitor || !context || !windowID || pid <= 0 || !waal_lock_capture_allowed() ||
-            !isFrontmost(pid)) return false;
+        if (!visitor || !context || !window || !windowID || pid <= 0 || !waal_lock_capture_allowed()) return false;
         if (@available(macOS 14.0, *)) {
-            id image = copyWindowImage(pid, windowID);
-            if (!image || !isFrontmost(pid)) return false;
+            id app = CFBridgingRelease(AXUIElementCreateApplication(pid));
+            if (!app) return false;
+            AXUIElementSetMessagingTimeout((__bridge AXUIElementRef)app, 0.25);
+            // Blocks retain this exact AX window even when ScreenCaptureKit completes after a timeout.
+            id target = (__bridge id)window;
+            id image = copyWindowImage(pid, windowID, app, target, background);
+            if (!image || !canObserveWindow(pid, windowID, app, target, background)) return false;
             int status = frameStatus((__bridge CGImageRef)image, visitor, context);
-            return isFrontmost(pid) ? status : 0;
+            return canObserveWindow(pid, windowID, app, target, background) ? status : 0;
         }
         return false;
     }

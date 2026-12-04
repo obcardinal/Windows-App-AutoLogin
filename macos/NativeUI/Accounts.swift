@@ -1863,9 +1863,9 @@ final class AccountDraftEditor: NSWindowController, NSWindowDelegate, NSTextFiel
         reconnect.target = self
         reconnect.action = #selector(reconnectChanged)
         reconnectRow = switchRow("Reconnect when locked", reconnect,
-            hint: "Reconnect this desktop when its window is in focus and Windows is locked.",
+            hint: "Reconnect this desktop when Windows shows the password screen.",
             AccountHelp(summary: "AutoLogin closes and reopens the VM when it detects the Windows password screen.",
-                        sections: [("When it runs", "Monitor checks the focused VM, even while you’re away.")]))
+                        sections: [("When it runs", "Monitor can check a window behind other apps on the current desktop. A full-screen VM must be in front. Reconnecting brings Windows App forward.")]))
         movementRow = switchRow("Move mouse in VM", movement,
             hint: "Move the pointer in the selected VM every 4 minutes.",
             AccountHelp(summary: "Monitor moves the pointer in this VM every 4 minutes without switching windows.",

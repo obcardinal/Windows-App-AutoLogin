@@ -59,7 +59,7 @@ impl RecognitionMaintenance {
 
     // Called from the existing worker loop, including while the Monitor is
     // stopped. The watcher signals changes through native filesystem events.
-    // Returns true only when a previously failed foreground scan can retry.
+    // Returns true only when a previously failed scan can retry.
     pub(super) fn update(&mut self, now: Instant) -> bool {
         if self.watch.is_none() && self.retry_watch_at.is_none_or(|at| at <= now) {
             self.watch = ModelCacheWatch::start();

@@ -2,12 +2,25 @@
 #![cfg(target_os = "macos")]
 
 use core_foundation::base::CFRelease;
-use objc2_foundation::NSRect;
+use objc2_foundation::{NSPoint, NSRect, NSSize};
 use std::ffi::c_void;
 
 #[link(name = "waal_lock_screen_capture", kind = "static")]
 unsafe extern "C" {
     fn waal_guest_content_rect(image: *const c_void) -> NSRect;
+    fn waal_visible_scroll_viewport(
+        window: NSRect,
+        scroll: NSRect,
+        document: NSRect,
+        horizontal_bar: NSRect,
+        vertical_bar: NSRect,
+    ) -> NSRect;
+    fn waal_complete_scroll_viewport(
+        visible: NSRect,
+        scroll: NSRect,
+        document: NSRect,
+        canvas: NSSize,
+    ) -> NSRect;
 }
 
 #[link(name = "CoreGraphics", kind = "framework")]
@@ -27,6 +40,97 @@ unsafe extern "C" {
 
 const BLACK: [u8; 4] = [0, 0, 0, 255];
 const WALLPAPER: [u8; 4] = [25, 42, 72, 255];
+
+fn rect(x: f64, y: f64, w: f64, h: f64) -> NSRect {
+    NSRect::new(NSPoint::new(x, y), NSSize::new(w, h))
+}
+
+#[test]
+fn background_mouse_uses_the_visible_document_on_a_scrolled_secondary_display() {
+    let window = rect(-1000., 30., 800., 600.);
+    let area = rect(-1000., 56., 800., 574.);
+    let content = rect(-1120., -140., 1920., 1080.);
+    let bottom = rect(-1000., 615., 785., 15.);
+    let right = rect(-215., 56., 15., 559.);
+    let absent = rect(f64::INFINITY, f64::INFINITY, 0., 0.);
+    unsafe {
+        assert_eq!(
+            waal_visible_scroll_viewport(window, area, content, bottom, right),
+            rect(-1000., 56., 785., 559.)
+        );
+        assert_eq!(
+            waal_visible_scroll_viewport(window, area, absent, absent, absent),
+            area
+        );
+        let small_document = rect(-800.5, 90.5, 320., 200.);
+        assert_eq!(
+            waal_visible_scroll_viewport(window, area, small_document, bottom, right),
+            small_document
+        );
+        let top = rect(-1000., 56., 800., 8.);
+        let left = rect(-1000., 56., 11., 574.);
+        assert_eq!(
+            waal_visible_scroll_viewport(window, area, content, top, left),
+            rect(-989., 64., 789., 566.)
+        );
+    }
+}
+
+#[test]
+fn recognition_requires_the_entire_guest_even_when_scrollbars_are_present() {
+    let area = rect(-1000., 56., 800., 574.);
+    let visible = rect(-1000., 56., 785., 559.);
+    let document = rect(-980., 58., 760., 550.);
+    let absent = rect(f64::INFINITY, f64::INFINITY, 0., 0.);
+    unsafe {
+        assert_eq!(
+            waal_complete_scroll_viewport(visible, area, document, document.size),
+            document
+        );
+        assert_eq!(
+            waal_complete_scroll_viewport(area, area, absent, area.size),
+            area
+        );
+        for (doc, canvas) in [
+            (absent, area.size),
+            (rect(-980., 58., 780., 550.), NSSize::new(780., 550.)),
+            (rect(-1001., 56., 785., 559.), visible.size),
+            (document, NSSize::new(1920., 1080.)),
+        ] {
+            assert!(!waal_complete_scroll_viewport(visible, area, doc, canvas)
+                .origin
+                .x
+                .is_finite());
+        }
+    }
+}
+
+#[test]
+fn background_mouse_requires_room_for_both_positions_inside_the_guest() {
+    let window = rect(50., 40., 800., 600.);
+    let area = rect(40., 68., 840., 600.);
+    let absent = rect(f64::INFINITY, f64::INFINITY, 0., 0.);
+    unsafe {
+        assert_eq!(
+            waal_visible_scroll_viewport(window, area, absent, absent, absent),
+            rect(50., 68., 800., 572.)
+        );
+        for document in [rect(-80., 68., 100., 500.), rect(849., 68., 100., 500.)] {
+            assert!(
+                !waal_visible_scroll_viewport(window, area, document, absent, absent)
+                    .origin
+                    .x
+                    .is_finite()
+            );
+        }
+        assert!(
+            !waal_visible_scroll_viewport(window, area, absent, area, absent)
+                .origin
+                .x
+                .is_finite()
+        );
+    }
+}
 
 struct Fixture {
     width: usize,

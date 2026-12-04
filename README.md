@@ -67,13 +67,15 @@ The client uses `list_accounts` to get the email and ID of each enabled account 
 
 Choose a desktop under **Connection → VM device**. AutoLogin fills in **Remote PC** from the saved device or reads it from the open VM automatically. It also checks when you open an account that has a selected VM but no address. If the desktop is disconnected, connect it in Windows App and select it again. Reconnect uses this address to distinguish between accounts. With one account, the address is optional.
 
-**Reconnect when locked** is on by default for linked desktops on macOS 14+. While the VM window is in focus, AutoLogin uses **Screen Recording** to check for the English Windows password screen, even if you step away. AutoLogin verifies the sign-in form and the controls in the lower-right corner of the Windows desktop. It recognizes the Accessibility icon beside either the Power button or the English keyboard indicator (`ENG`). AutoLogin processes the image in memory on your Mac and discards it. Password entry takes place in Windows App's verified credential prompt.
+**Reconnect when locked** is on by default for linked desktops on macOS 14+. AutoLogin uses **Screen Recording** to check the individual VM window for the English Windows password screen. Monitor can check a window on the current Mac desktop even when another app covers it. Minimized windows and hidden apps are skipped. A full-screen VM must be in front.
+
+The full guest desktop must fit in the VM window so Monitor can verify the sign-in form and the controls in the lower-right corner. It recognizes the Accessibility icon beside either the Power button or the English keyboard indicator (`ENG`). AutoLogin processes the image in memory on your Mac and discards it. After detecting a lock in a background window, AutoLogin brings the linked VM forward and checks the password screen again before closing and reopening it. Password entry takes place in Windows App's verified credential prompt.
 
 While at least one active linked account uses this option, AutoLogin restores missing recognition models in the background, even when no desktop is open.
 
 ### Move the mouse in a linked VM
 
-After choosing **VM device**, you can enable **Move mouse in VM** for that account. While Monitor is running, AutoLogin sends a small pointer movement to the identified VM window every four minutes without bringing it to the foreground or moving your Mac’s pointer. The option is off by default.
+After choosing **VM device**, you can enable **Move mouse in VM** for that account. While Monitor is running, AutoLogin sends a small pointer movement to the identified VM window every four minutes without bringing it to the foreground or moving your Mac’s pointer. In a scrollable VM window, the movement stays inside the visible part of the guest desktop. The option is off by default.
 
 AutoLogin remembers the window’s device while it stays open. If the window cannot be matched to the selected VM unambiguously, it sends no movement.
 

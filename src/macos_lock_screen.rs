@@ -32,9 +32,12 @@ unsafe extern "C" {
     fn waal_lock_capture_request() -> bool;
     fn waal_record_capture_request() -> bool;
     fn waal_open_capture_preferences() -> bool;
+    fn waal_windowed_visible(pid: i32, window_id: u32, window: *const c_void) -> bool;
     fn waal_observe_lock_screen(
         pid: i32,
         window_id: u32,
+        window: *const c_void,
+        background_windowed: bool,
         visitor: extern "C" fn(*mut c_void, i32, *const u8, usize, f32, f64, f64, f64, f64),
         context: *mut c_void,
     ) -> i32;
@@ -162,13 +165,30 @@ fn request_permission(
 mod directory;
 use directory::{visit_account_line, FrameRead};
 
-pub(crate) fn observe(pid: i32, window_id: u32, usernames: &[&str]) -> LockScreenObservation {
+/// Recheck the window's current Space and presentation without taking another screenshot.
+pub(crate) fn windowed_visible(
+    pid: i32,
+    window_id: u32,
+    window: &crate::macos_ax::AxElement,
+) -> bool {
+    unsafe { waal_windowed_visible(pid, window_id, window.as_raw()) }
+}
+
+pub(crate) fn observe(
+    pid: i32,
+    window_id: u32,
+    usernames: &[&str],
+    window: &crate::macos_ax::AxElement,
+    background_windowed: bool,
+) -> LockScreenObservation {
     let mut frame = FrameRead::new(usernames);
     // The native bridge completes all callbacks before the borrowed frame goes out of scope.
     let result = unsafe {
         waal_observe_lock_screen(
             pid,
             window_id,
+            window.as_raw(),
+            background_windowed,
             visit_account_line,
             std::ptr::from_mut(&mut frame).cast(),
         )

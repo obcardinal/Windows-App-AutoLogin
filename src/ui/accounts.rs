@@ -3263,7 +3263,7 @@ fn show_locked_vm_reconnect(
     ui.scope(|ui| {
         ui.spacing_mut().item_spacing.y = 2.0;
         let label = "Reconnect when locked";
-        let hint = "Reconnect this desktop when its window is in focus and Windows is locked.";
+        let hint = "Reconnect this desktop when Windows shows the password screen.";
         let enabled = supported || account.reconnect_locked_vm;
         let changed = account_editor_switch(
             ui,
@@ -3276,7 +3276,7 @@ fn show_locked_vm_reconnect(
                     ui,
                     label,
                     RECONNECT_HELP,
-                    &[("When it runs", "Monitor checks the focused VM, even while you’re away.")],
+                    &[("When it runs", "Monitor can check a window behind other apps on the current desktop. A full-screen VM must be in front. Reconnecting brings Windows App forward.")],
                 )
             },
         );
@@ -6438,7 +6438,7 @@ mod tests {
         assert!(visible_text_rects(&granted, "Open System Settings…").is_empty());
         assert!(visible_text_rects(
             &granted,
-            "Reconnect this desktop when its window is in focus and Windows is locked."
+            "Reconnect this desktop when Windows shows the password screen."
         )
         .is_empty());
         assert_eq!(requests.get(), 2);

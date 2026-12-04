@@ -500,8 +500,8 @@ impl Windows {
                 continue;
             }
             let mut viewport = Rect::default();
-            // The same remote-display geometry check used by reconnect, without
-            // its foreground requirement or screen capture.
+            // In a scrollable window, only the visible guest area can receive
+            // movement. This lookup neither activates nor captures the window.
             if !unsafe {
                 waal_background_guest_viewport(window.element.raw, pid, id, &mut viewport)
             } {

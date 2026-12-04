@@ -2092,8 +2092,11 @@ pub(crate) fn spawn(
             #[cfg(target_os = "windows")]
             let status_check_start = Instant::now();
             #[cfg(target_os = "macos")]
-            let (monitor_observation, macos_monitor_snapshot_this_tick) =
-                monitor.check_status_with_snapshot();
+            let (monitor_observation, macos_monitor_snapshot_this_tick) = monitor
+                .check_status_with_snapshot(
+                    automation_slot.available_permits() != 0
+                        && locked_vm.windowed_scan_due(Instant::now()),
+                );
             #[cfg(target_os = "macos")]
             if let Err(reason) = pause_latch.ensure_attempt_current(
                 current_generation,
@@ -2774,6 +2777,7 @@ mod tests {
             target_window_observed: true,
             session_presentation: None,
             split_focus_desktop: None,
+            windowed_desktops: None,
             selected_prompt_present: false,
             prompt_candidate_count: 0,
         };
@@ -2799,7 +2803,9 @@ mod tests {
 
         assert_eq!(
             implementation
-                .matches("monitor.check_status_with_snapshot()")
+                .split_whitespace()
+                .collect::<String>()
+                .matches("monitor.check_status_with_snapshot(")
                 .count(),
             1
         );

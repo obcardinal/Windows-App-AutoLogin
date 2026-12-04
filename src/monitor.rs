@@ -33,6 +33,7 @@ pub(crate) struct MacosMonitorSnapshot {
     pub(crate) target_window_observed: bool,
     pub(crate) session_presentation: Option<crate::macos_ax::SessionPresentation>,
     pub(crate) split_focus_desktop: Option<crate::macos_ax::ReconnectDesktop>,
+    pub(crate) windowed_desktops: Option<Vec<crate::macos_ax::ReconnectDesktop>>,
     pub(crate) selected_prompt_present: bool,
     pub(crate) prompt_candidate_count: usize,
 }
@@ -60,7 +61,7 @@ impl AppMonitor {
     pub(crate) fn check_status(&self) -> MonitorObservation {
         #[cfg(target_os = "macos")]
         {
-            self.check_status_with_snapshot().0
+            self.check_status_with_snapshot(false).0
         }
         #[cfg(target_os = "windows")]
         {
@@ -76,8 +77,9 @@ impl AppMonitor {
     #[cfg(target_os = "macos")]
     pub(crate) fn check_status_with_snapshot(
         &self,
+        include_windowed_desktops: bool,
     ) -> (MonitorObservation, Option<MacosMonitorSnapshot>) {
-        check_status_macos_with_snapshot(&self.config)
+        check_status_macos_with_snapshot(&self.config, include_windowed_desktops)
     }
 }
 
@@ -109,10 +111,12 @@ struct FormInspection {
 #[cfg(target_os = "macos")]
 fn check_status_macos_with_snapshot(
     config: &Config,
+    include_windowed_desktops: bool,
 ) -> (MonitorObservation, Option<MacosMonitorSnapshot>) {
     let (inspection, snapshot) = inspect_windows_app_macos_native_with_snapshot(
         &config.macos_app_name,
         config.require_password_prompt_focus,
+        include_windowed_desktops,
     );
     (observation_from_macos_inspection(&inspection), snapshot)
 }
@@ -188,22 +192,24 @@ fn status_from_macos_inspection(inspection: &WindowInspection) -> MonitorStatus 
 fn inspect_windows_app_macos_native_with_snapshot(
     app_name: &str,
     require_focus: bool,
+    include_windowed_desktops: bool,
 ) -> (WindowInspection, Option<MacosMonitorSnapshot>) {
     // Share this single native traversal between status classification and
     // background no-prompt evidence.
-    window_inspection_with_snapshot_from_native_result(crate::macos_ax::inspect(
-        app_name,
-        require_focus,
-    ))
+    window_inspection_with_snapshot_from_native_result(
+        crate::macos_ax::inspect(app_name, require_focus),
+        include_windowed_desktops,
+    )
 }
 
 #[cfg(target_os = "macos")]
 fn window_inspection_with_snapshot_from_native_result(
     native_result: anyhow::Result<crate::macos_ax::MacosInspection>,
+    include_windowed_desktops: bool,
 ) -> (WindowInspection, Option<MacosMonitorSnapshot>) {
     match native_result {
         Ok(inspection) => {
-            let snapshot = macos_monitor_snapshot(&inspection);
+            let snapshot = macos_monitor_snapshot(&inspection, include_windowed_desktops);
             // Count rejected candidates as well. A title collision or multiple
             // forms cannot be classified as a connected, unobstructed desktop.
             let selected_form = inspection.prompt.as_ref().map(|prompt| FormInspection {
@@ -237,7 +243,10 @@ fn window_inspection_with_snapshot_from_native_result(
 }
 
 #[cfg(target_os = "macos")]
-fn macos_monitor_snapshot(inspection: &crate::macos_ax::MacosInspection) -> MacosMonitorSnapshot {
+fn macos_monitor_snapshot(
+    inspection: &crate::macos_ax::MacosInspection,
+    include_windowed_desktops: bool,
+) -> MacosMonitorSnapshot {
     let target = inspection.target.as_ref();
     let target_window_observed = target_window_is_observed(
         target.map(|target| (target.process_id, target.window_title.as_str())),
@@ -255,6 +264,7 @@ fn macos_monitor_snapshot(inspection: &crate::macos_ax::MacosInspection) -> Maco
         target_window_observed,
         session_presentation: inspection.foreground_session_presentation(),
         split_focus_desktop: inspection.split_focus_desktop.clone(),
+        windowed_desktops: include_windowed_desktops.then(|| inspection.windowed_desktops()),
         selected_prompt_present: inspection.prompt.is_some(),
         prompt_candidate_count: inspection.prompts.len(),
     }
@@ -455,9 +465,10 @@ mod tests {
 
     #[test]
     fn successful_process_absence_still_produces_a_complete_snapshot() {
-        let (inspection, snapshot) = window_inspection_with_snapshot_from_native_result(Ok(
-            crate::macos_ax::MacosInspection::default(),
-        ));
+        let (inspection, snapshot) = window_inspection_with_snapshot_from_native_result(
+            Ok(crate::macos_ax::MacosInspection::default()),
+            false,
+        );
 
         assert_eq!(inspection.process_found, Some(false));
         assert_eq!(
@@ -470,6 +481,7 @@ mod tests {
                 target_window_observed: false,
                 session_presentation: None,
                 split_focus_desktop: None,
+                windowed_desktops: None,
                 selected_prompt_present: false,
                 prompt_candidate_count: 0,
             })
@@ -478,9 +490,10 @@ mod tests {
 
     #[test]
     fn failed_native_inspection_has_no_snapshot() {
-        let (inspection, snapshot) = window_inspection_with_snapshot_from_native_result(Err(
-            anyhow::anyhow!("synthetic inspection failure"),
-        ));
+        let (inspection, snapshot) = window_inspection_with_snapshot_from_native_result(
+            Err(anyhow::anyhow!("synthetic inspection failure")),
+            false,
+        );
 
         assert_eq!(inspection.process_found, None);
         assert_eq!(snapshot, None);

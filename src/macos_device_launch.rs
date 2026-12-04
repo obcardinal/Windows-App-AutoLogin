@@ -734,7 +734,7 @@ pub(super) fn center_window(app: &AxElement) -> Option<AxElement> {
     windows.next().is_none().then_some(window)
 }
 
-fn is_center_window(window: &AxElement) -> bool {
+pub(super) fn is_center_window(window: &AxElement) -> bool {
     let [role, subrole, title] = window.string_attrs(&[AX_ROLE, AX_SUBROLE, AX_TITLE]);
     role.as_deref() == Some("AXWindow")
         && subrole.as_deref() == Some("AXStandardWindow")

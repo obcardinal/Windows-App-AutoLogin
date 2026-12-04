@@ -56,7 +56,11 @@ bool waal_post_vm_mouse_move(int32_t pid, uint32_t window_id,
             !currentWindowBounds(pid, window_id, &bounds) ||
             !CGRectContainsRect(bounds, viewport)) return false;
 
-        CGPoint screenPoint = CGPointMake(CGRectGetMidX(viewport) + (move_right ? 0.5 : -0.5),
+        // A one-point round trip can map to a single guest pixel when Windows
+        // App scales the remote desktop up. Keep both positions inside the view.
+        double step = fmin(4.0, viewport.size.width - 1.0);
+        double delta = move_right ? step : -step;
+        CGPoint screenPoint = CGPointMake(CGRectGetMidX(viewport) + delta / 2.0,
                                           CGRectGetMidY(viewport));
         // The receiving process converts global coordinates to its own window.
         // Constructing NSEvent here with a foreign window number embeds stale
@@ -68,7 +72,7 @@ bool waal_post_vm_mouse_move(int32_t pid, uint32_t window_id,
         CGEventSetIntegerValueField(event, kCGMouseEventWindowUnderMousePointer, window_id);
         CGEventSetIntegerValueField(event, kCGMouseEventWindowUnderMousePointerThatCanHandleThisEvent,
                                     window_id);
-        CGEventSetIntegerValueField(event, kCGMouseEventDeltaX, move_right ? 1 : -1);
+        CGEventSetIntegerValueField(event, kCGMouseEventDeltaX, llround(delta));
         CGEventSetIntegerValueField(event, kCGMouseEventDeltaY, 0);
         CGEventPostToPid(pid, event);
         CFRelease(event);

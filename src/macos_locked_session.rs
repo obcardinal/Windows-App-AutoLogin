@@ -2,10 +2,11 @@
 //! is only a reason to reconnect; this module never retrieves or sends a password.
 use super::{
     device_launch::{self, SavedDevice},
-    device_windows, remote_pc_info, usernames_match, AXUIElementRef, AxElement, AX_ENABLED,
-    AX_FRONTMOST, AX_PRESS, AX_SHEETS, AX_TITLE, AX_WINDOWS,
+    device_windows, is_hidden, remote_pc_info, sheet_candidates_for_window, usernames_match,
+    AXUIElementRef, AxElement, AX_ENABLED, AX_FRONTMOST, AX_PRESS, AX_ROLE, AX_SHEETS, AX_SUBROLE,
+    AX_TITLE, AX_WINDOWS,
 };
-use crate::macos_lock_screen::log_reconnect;
+use crate::macos_lock_screen::{self, log_reconnect, LockScreenObservation};
 use crate::models::{canonical_remote_pc, Account};
 use anyhow::{ensure, Context, Result};
 use std::time::{Duration, Instant};
@@ -19,6 +20,7 @@ pub(crate) struct LockedSession {
     username: String,
     remote_pc: Option<String>,
     matched_by_remote_pc: bool,
+    began_in_background: bool,
     other_sessions: Vec<String>,
 }
 
@@ -87,6 +89,21 @@ pub(crate) fn should_probe(accounts: &[Account], title: &str, has_session_window
         .iter()
         .any(|a| a.vm_target == title && a.locked_vm_reconnect_enabled())
         || (has_session_window_id && can_match_by_endpoint(accounts, title))
+}
+
+pub(crate) fn reconnect_usernames(accounts: &[Account]) -> Vec<&str> {
+    // Keep account indices stable. An opted-out duplicate must not mask a
+    // directory login matched against a reconnect-enabled account.
+    accounts
+        .iter()
+        .map(|account| {
+            if account.locked_vm_reconnect_enabled() {
+                account.username.as_str()
+            } else {
+                ""
+            }
+        })
+        .collect()
 }
 
 fn account_for_endpoint<'a>(
@@ -266,6 +283,85 @@ fn focused_desktop(app: &AxElement) -> Result<Option<(String, AxElement, Vec<Str
     Ok((count == 1).then_some((title, focused, others)))
 }
 
+// Window → Close is routed to the key VM. To qualify a background window for
+// a later handoff, its native menu entry and AX window must both be unique.
+// Reading either of these leaves the user's current window in place.
+fn windowed_desktop(
+    app: &AxElement,
+    pid: i32,
+    title: &str,
+    expected_id: u32,
+) -> Result<Option<(String, AxElement, Vec<String>)>> {
+    if app.process_id() != Some(pid) || is_hidden(app) {
+        return Ok(None);
+    }
+    let entries = device_windows::session_entries(app)?;
+    if device_windows::exact_session(&entries, title)?.is_none() {
+        return Ok(None);
+    }
+    let mut matched = None;
+    for window in app.array_attr_result(AX_WINDOWS)? {
+        if is_hidden(&window) {
+            continue;
+        }
+        if window.process_id() != Some(pid)
+            || window.bool_attr("AXModal") == Some(true)
+            || window.string_attr(AX_ROLE).as_deref() != Some("AXWindow")
+            || window.string_attr(AX_SUBROLE).as_deref() != Some("AXStandardWindow")
+            || !sheet_candidates_for_window(&window)?.is_empty()
+        {
+            return Ok(None);
+        }
+        let Some(name) = window.string_attr(AX_TITLE) else {
+            return Ok(None);
+        };
+        if name != title {
+            // Avoid taking focus from a connection dialog, account picker, or
+            // other native prompt while another account is being used.
+            if !device_launch::is_center_window(&window)
+                && device_windows::exact_session(&entries, &name)?.is_none()
+            {
+                return Ok(None);
+            }
+            continue;
+        }
+        if matched.is_some()
+            || device_launch::is_center_window(&window)
+            || window_id(&window) != Some(expected_id)
+        {
+            return Ok(None);
+        }
+        matched = Some(window);
+    }
+    let (_, others) = session_members(title, entries);
+    // AXWindows can still contain a desktop on another Space. Check the exact
+    // Window Server surface again immediately before authorizing a handoff.
+    Ok(matched
+        .filter(|window| macos_lock_screen::windowed_visible(pid, expected_id, window))
+        .map(|window| (title.to_owned(), window, others)))
+}
+
+fn can_raise_locked_window(
+    accounts: &[Account],
+    title: &str,
+    other_sessions: &[String],
+    bound_account: Option<&str>,
+    visible_account: Option<&str>,
+) -> bool {
+    if let Some(bound) = bound_account {
+        return visible_account.is_none_or(|visible| visible == bound);
+    }
+    // A renamed window has no title binding. Only raise it when the guest
+    // shows the exact sign-in identity of an eligible, unique endpoint owner.
+    // Connection Information must still confirm that endpoint before Close.
+    accounts.iter().any(|account| {
+        visible_account == Some(account.id.as_str())
+            && canonical_remote_pc(&account.remote_pc)
+                .and_then(|host| account_for_endpoint(accounts, title, other_sessions, &host))
+                .is_some_and(|owner| owner.id == account.id)
+    })
+}
+
 pub(crate) struct SessionProbe<'a> {
     pub(crate) pid: i32,
     pub(crate) window_id: u32,
@@ -274,6 +370,7 @@ pub(crate) struct SessionProbe<'a> {
     window: AxElement,
     other_sessions: Vec<String>,
     direct: Option<(&'a Account, BoundDevice)>,
+    background: bool,
 }
 
 impl SessionProbe<'_> {
@@ -281,14 +378,51 @@ impl SessionProbe<'_> {
         self.direct.as_ref().map(|(account, _)| account.id.as_str())
     }
 
+    pub(crate) fn observe_lock_screen(&self, usernames: &[&str]) -> LockScreenObservation {
+        macos_lock_screen::observe(
+            self.pid,
+            self.window_id,
+            usernames,
+            &self.window,
+            self.background,
+        )
+    }
+
     // Called only after OCR recognized the Windows password screen. An
     // unmatched title can be linked only by this native session's own address.
     pub(crate) fn identify_locked(
         self,
         accounts: &[Account],
+        visible_account: Option<&str>,
         cancelled: &impl Fn() -> bool,
     ) -> Result<Option<LockedSession>> {
         ensure!(!cancelled(), "Cancelled.");
+        if self.background {
+            if !can_raise_locked_window(
+                accounts,
+                &self.title,
+                &self.other_sessions,
+                self.known_account_id(),
+                visible_account,
+            ) {
+                return Ok(None);
+            }
+            let changed = || {
+                cancelled()
+                    || !windowed_desktop(&self.app, self.pid, &self.title, self.window_id)
+                        .is_ok_and(|desktop| {
+                            desktop.is_some_and(|(_, window, others)| {
+                                window.same_element(&self.window) && others == self.other_sessions
+                            })
+                        })
+            };
+            let focused =
+                device_windows::focus_session_in_app(&self.app, &self.title, &changed, || {})?;
+            ensure!(
+                focused.is_some_and(|w| w.same_element(&self.window)) && !changed(),
+                "The locked desktop changed before it could be selected."
+            );
+        }
         let matched_by_remote_pc = self.direct.is_none();
         let (account, device) = if let Some(binding) = self.direct {
             binding
@@ -320,6 +454,7 @@ impl SessionProbe<'_> {
             username: account.username.clone(),
             remote_pc: canonical_remote_pc(&account.remote_pc),
             matched_by_remote_pc,
+            began_in_background: self.background,
             other_sessions: self.other_sessions,
         };
         if matched_by_remote_pc {
@@ -338,14 +473,23 @@ pub(crate) fn probe<'a>(
     requested_pid: i32,
     requested_title: &str,
     requested_window_id: Option<u32>,
+    background: bool,
 ) -> Result<Option<SessionProbe<'a>>> {
     let Some(app) = device_windows::running_app()? else {
         return Ok(None);
     };
-    let Some((title, focused, other_sessions)) = focused_desktop(&app)? else {
+    let desktop = if background {
+        let Some(id) = requested_window_id else {
+            return Ok(None);
+        };
+        windowed_desktop(&app, requested_pid, requested_title, id)?
+    } else {
+        focused_desktop(&app)?
+    };
+    let Some((title, window, other_sessions)) = desktop else {
         return Ok(None);
     };
-    let Some(id) = window_id(&focused) else {
+    let Some(id) = window_id(&window) else {
         return Ok(None);
     };
     let pid = app.process_id().context("Windows App changed.")?;
@@ -374,9 +518,10 @@ pub(crate) fn probe<'a>(
         window_id: id,
         title,
         app,
-        window: focused,
+        window,
         direct,
         other_sessions,
+        background,
     }))
 }
 
@@ -387,6 +532,7 @@ fn same_focused_session(session: &LockedSession, app: &AxElement) -> Result<AxEl
         app.process_id() == Some(session.pid)
             && title == session.title()
             && others == session.other_sessions
+            && (!session.began_in_background || window.bool_attr("AXFullScreen") == Some(false))
             && window_id(&window) == Some(session.window_id),
         "The connected desktop changed."
     );
@@ -509,6 +655,20 @@ fn wait_for_close_command<T>(
     }
 }
 
+fn still_locked_for_account(
+    observation: LockScreenObservation,
+    session_account_id: &str,
+    accounts: &[Account],
+) -> bool {
+    match observation {
+        LockScreenObservation::Password => true,
+        LockScreenObservation::AccountPassword(index) => accounts
+            .get(index)
+            .is_some_and(|account| account.id == session_account_id),
+        _ => false,
+    }
+}
+
 pub(crate) fn reconnect(
     session: &LockedSession,
     accounts: &[Account],
@@ -528,24 +688,43 @@ pub(crate) fn reconnect(
         );
     }
     let target = preflight_reconnect(session, accounts, &app, &window, verified_host, &cancelled)?;
+    let check_window = || {
+        ensure!(
+            !cancelled()
+                && app.process_id() == Some(session.pid)
+                && device_windows::focused_session(&app, session.title()).is_some_and(|w| w
+                    .same_element(&window)
+                    && window_id(&w) == Some(session.window_id))
+                && (!session.began_in_background
+                    || window.bool_attr("AXFullScreen") == Some(false))
+                && window
+                    .optional_relationship_array_attr_result(AX_SHEETS)?
+                    .is_empty(),
+            "The selected desktop changed."
+        );
+        Ok(())
+    };
+    if session.began_in_background {
+        // Windows App may have shown its last painted frame behind another
+        // window. Recheck the live, raised VM after native card verification.
+        check_window()?;
+        let observation = macos_lock_screen::observe(
+            session.pid,
+            session.window_id,
+            &reconnect_usernames(accounts),
+            &window,
+            false,
+        );
+        ensure!(
+            still_locked_for_account(observation, &session.account_id, accounts),
+            "The selected desktop no longer shows the expected Windows sign-in screen."
+        );
+    }
     // AppKit can return focus to the VM before its Window menu is populated.
     // Wait only while that exact session stays in front, without raising it.
     let close = wait_for_close_command(
         Instant::now() + Duration::from_secs(2),
-        || {
-            ensure!(
-                app.process_id() == Some(session.pid)
-                    && device_windows::focused_session(&app, session.title()).is_some_and(|w| w
-                        .same_element(&window)
-                        && window_id(&w) == Some(session.window_id))
-                    && window
-                        .optional_relationship_array_attr_result(AX_SHEETS)?
-                        .is_empty()
-                    && !cancelled(),
-                "The selected desktop changed."
-            );
-            Ok(())
-        },
+        check_window,
         || {
             let close = device_launch::menu_item(&app, &["Window", "窗口"], &["Close", "关闭"])
                 .filter(|item| {
@@ -692,6 +871,88 @@ mod tests {
     }
 
     #[test]
+    fn background_handoff_requires_a_bound_window_or_identified_unique_endpoint_owner() {
+        let mut owner = account();
+        owner.remote_pc = "owner.example.test".to_owned();
+        let id = owner.id.clone();
+        let accounts = std::slice::from_ref(&owner);
+        assert!(can_raise_locked_window(
+            accounts,
+            "Desktop",
+            &[],
+            Some(&id),
+            None
+        ));
+        assert!(can_raise_locked_window(
+            accounts,
+            "Desktop",
+            &[],
+            Some(&id),
+            Some(&id)
+        ));
+        assert!(!can_raise_locked_window(
+            accounts,
+            "Desktop",
+            &[],
+            Some(&id),
+            Some("other")
+        ));
+        assert!(!can_raise_locked_window(
+            accounts,
+            "Renamed",
+            &[],
+            None,
+            None
+        ));
+        assert!(can_raise_locked_window(
+            accounts,
+            "Renamed",
+            &[],
+            None,
+            Some(&id)
+        ));
+        assert!(!can_raise_locked_window(
+            accounts,
+            "Renamed",
+            &["Desktop".into()],
+            None,
+            Some(&id)
+        ));
+        let mut other = Account::new("other@example.test");
+        other.remote_pc = owner.remote_pc.clone();
+        assert!(!can_raise_locked_window(
+            &[owner, other],
+            "Renamed",
+            &[],
+            None,
+            Some(&id)
+        ));
+    }
+
+    #[test]
+    fn background_reconnect_checks_the_raised_sign_in_screen_before_close() {
+        use LockScreenObservation::*;
+        let mut disabled = Account::new("owner@example.test");
+        disabled.enabled = false;
+        let owner = account();
+        let id = owner.id.clone();
+        let accounts = [disabled, owner];
+        assert_eq!(reconnect_usernames(&accounts), ["", "owner@example.test"]);
+        for observation in [Password, AccountPassword(1)] {
+            assert!(still_locked_for_account(observation, &id, &accounts));
+        }
+        for observation in [
+            Other,
+            Unavailable,
+            RecognitionFailed,
+            AccountPassword(0),
+            AccountPassword(2),
+        ] {
+            assert!(!still_locked_for_account(observation, &id, &accounts));
+        }
+    }
+
+    #[test]
     fn renamed_window_needs_an_observed_session_and_the_exact_connection_address() {
         let mut owner = account();
         owner.remote_pc = "Assigned.Example.Test.".into();
@@ -722,6 +983,7 @@ mod tests {
             username: owner.username.clone(),
             remote_pc: Some(host.into()),
             matched_by_remote_pc: true,
+            began_in_background: false,
             other_sessions: vec![],
         };
         assert_eq!(

@@ -86,6 +86,7 @@ const CG_EVENT_FLAG_MASK_COMMAND: u64 = 1 << 20;
 pub(crate) struct MacosInspection {
     pub(crate) process_found: bool,
     pub(crate) target: Option<MacosTarget>,
+    background_reconnect_pid: Option<i32>,
     pub(crate) split_focus_desktop: Option<ReconnectDesktop>,
     pub(crate) prompt: Option<MacosPrompt>,
     pub(crate) prompts: Vec<MacosPrompt>,
@@ -122,6 +123,37 @@ pub(crate) struct ReconnectDesktop {
 }
 
 impl MacosInspection {
+    pub(crate) fn windowed_desktops(&self) -> Vec<ReconnectDesktop> {
+        if !self.prompts.is_empty() {
+            return Vec::new();
+        }
+        let Some(pid) = self.background_reconnect_pid else {
+            return Vec::new();
+        };
+        self.session_windows
+            .iter()
+            .filter_map(|entry| {
+                if entry.process_id != pid {
+                    return None;
+                }
+                let window = entry.window.as_ref()?;
+                if window.bool_attr("AXMinimized") != Some(false)
+                    || window.bool_attr("AXFullScreen") != Some(false)
+                {
+                    return None;
+                }
+                Some(ReconnectDesktop {
+                    process_id: pid,
+                    title: entry.title.clone(),
+                    presentation: SessionPresentation {
+                        window_id: locked_session::window_id(window)?,
+                        fullscreen: Some(false),
+                    },
+                })
+            })
+            .collect()
+    }
+
     fn unique_prompt(
         &self,
         require_unique_window_title: bool,
@@ -455,7 +487,7 @@ impl MacosVerifiedPrompt {
     }
 }
 
-struct AxElement {
+pub(crate) struct AxElement {
     raw: AXUIElementRef,
 }
 
@@ -533,6 +565,10 @@ impl Clone for AxElement {
 }
 
 impl AxElement {
+    pub(crate) fn as_raw(&self) -> AXUIElementRef {
+        self.raw
+    }
+
     fn application(pid: i32) -> Option<Self> {
         let raw = unsafe { AXUIElementCreateApplication(pid) };
         if raw.is_null() {
@@ -949,6 +985,9 @@ fn inspect_process(
         }
         let app_frontmost = frontmost == Some(true);
         let app_hidden = is_hidden(&app);
+        if inspect_reconnect && frontmost.is_some() && !app_hidden {
+            inspection.background_reconnect_pid = Some(process.pid);
+        }
         let windows = app
             .array_attr_result(AX_WINDOWS)
             .context("unable to enumerate trusted application windows")?;
