@@ -3,6 +3,8 @@ use crate::app::{
     CONFIG_MUTATION_RECOVERY_REASON,
 };
 use crate::autostart;
+#[cfg(target_os = "macos")]
+use crate::macos_mcp_clients::Provider;
 use crate::models::{AppConfig, AppSettings, FIXED_POLL_INTERVAL_SECS};
 use crate::single_instance::{self, MonitorControlCommand};
 use crate::storage::{
@@ -35,6 +37,8 @@ struct QueuedSettingsIntent {
     show_menu_diagnostics: Option<bool>,
     close_connection_center_after_connect: Option<bool>,
     require_password_prompt_focus: Option<bool>,
+    #[cfg(target_os = "macos")]
+    mcp_clients: Vec<(Provider, bool)>,
     use_keyring: Option<bool>,
 }
 
@@ -57,6 +61,14 @@ impl QueuedSettingsIntent {
         {
             self.close_connection_center_after_connect =
                 Some(after.close_connection_center_after_connect);
+        }
+        #[cfg(target_os = "macos")]
+        for client in Provider::ALL {
+            let enabled = after.mcp_client_enabled(client);
+            if before.mcp_client_enabled(client) != enabled {
+                self.mcp_clients.retain(|(saved, _)| *saved != client);
+                self.mcp_clients.push((client, enabled));
+            }
         }
         if before.use_keyring != after.use_keyring {
             self.use_keyring = Some(after.use_keyring);
@@ -90,6 +102,15 @@ impl QueuedSettingsIntent {
             self.close_connection_center_after_connect =
                 Some(latest.close_connection_center_after_connect);
         }
+        #[cfg(target_os = "macos")]
+        for client in Provider::ALL {
+            let enabled = latest.mcp_client_enabled(client);
+            if requested.mcp_client_enabled(client) != enabled
+                && !self.mcp_clients.iter().any(|(saved, _)| *saved == client)
+            {
+                self.mcp_clients.push((client, enabled));
+            }
+        }
         if self.use_keyring.is_none() && requested.use_keyring != latest.use_keyring {
             self.use_keyring = Some(latest.use_keyring);
         }
@@ -116,6 +137,10 @@ impl QueuedSettingsIntent {
         }
         if let Some(value) = self.close_connection_center_after_connect {
             rebased.close_connection_center_after_connect = value;
+        }
+        #[cfg(target_os = "macos")]
+        for &(client, enabled) in &self.mcp_clients {
+            rebased.set_mcp_client_enabled(client, enabled);
         }
         if let Some(value) = self.use_keyring {
             rebased.use_keyring = value;
@@ -169,6 +194,8 @@ enum SettingsSection {
     WindowsApp,
     Security,
     #[cfg(target_os = "macos")]
+    Integrations,
+    #[cfg(target_os = "macos")]
     TwoFactor,
 }
 
@@ -178,6 +205,8 @@ impl SettingsSection {
         #[cfg(target_os = "macos")]
         (Self::WindowsApp, "Windows App"),
         (Self::Security, "Security"),
+        #[cfg(target_os = "macos")]
+        (Self::Integrations, "Integrations"),
         #[cfg(target_os = "macos")]
         (Self::TwoFactor, "2FA"),
     ];
@@ -205,6 +234,12 @@ pub fn show(ui: &mut egui::Ui, app: &mut AutoLoginApp) -> f32 {
     }
 
     let selected = section_picker(ui);
+    #[cfg(target_os = "macos")]
+    let clients_id = egui::Id::new("installed_mcp_clients");
+    #[cfg(target_os = "macos")]
+    if selected != SettingsSection::Integrations {
+        ui.data_mut(|data| data.remove::<Vec<Provider>>(clients_id));
+    }
     ui.add_space(4.0);
     #[cfg(target_os = "macos")]
     if selected != SettingsSection::TwoFactor {
@@ -246,6 +281,38 @@ pub fn show(ui: &mut egui::Ui, app: &mut AutoLoginApp) -> f32 {
                         "When off, AutoLogin can fill a verified password prompt while you work in another app.",
                     ) || changed
                 };
+                changed
+            }),
+            #[cfg(target_os = "macos")]
+            SettingsSection::Integrations => preference_card(ui, app, |ui, settings| {
+                egui::Frame::new()
+                    .inner_margin(egui::Margin::same(SETTINGS_CARD_PADDING))
+                    .show(ui, |ui| {
+                        ui.label("Local MCP server");
+                        ui.add_space(4.0);
+                        ui.label(egui::RichText::new("Starts when a client connects.").small().color(theme::MUTED));
+                    });
+                let clients = ui.data_mut(|data| data
+                    .get_temp_mut_or_insert_with(clients_id, Provider::detected).clone());
+                let mut changed = false;
+                for &client in &clients {
+                    row_divider(ui);
+                    let mut enabled = settings.mcp_client_enabled(client);
+                    if preference_switch(ui, &mut enabled, client.title(), "Connect this client to AutoLogin.") {
+                        settings.set_mcp_client_enabled(client, enabled);
+                        changed = true;
+                    }
+                }
+                let missing = Provider::ALL
+                    .into_iter()
+                    .filter(|client| !clients.contains(client))
+                    .map(Provider::title)
+                    .collect::<Vec<_>>();
+                if !missing.is_empty() {
+                    row_divider(ui);
+                    ui.add_space(f32::from(SETTINGS_CARD_PADDING));
+                    preference_hint(ui, &format!("Supported apps not found on this Mac: {}", missing.join(", ")));
+                }
                 changed
             }),
             #[cfg(target_os = "macos")]
@@ -771,7 +838,7 @@ struct SettingsSaveTransactionResult {
 }
 
 fn persist_settings(config: &AppConfig, draft: AppSettings) -> SettingsSaveTransactionResult {
-    save_settings_transaction(
+    let result = save_settings_transaction(
         config,
         draft,
         autostart::set_enabled,
@@ -782,7 +849,41 @@ fn persist_settings(config: &AppConfig, draft: AppSettings) -> SettingsSaveTrans
         crate::storage::commit_storage_mode_migration,
         crate::storage::clear_pending_storage_operation,
         crate::storage::mark_storage_recovery_blocked,
-    )
+    );
+    #[cfg(target_os = "macos")]
+    let result = sync_changed_mcp_clients(&config.settings, result, crate::sync_mcp_registrations);
+    result
+}
+
+#[cfg(target_os = "macos")]
+fn sync_changed_mcp_clients(
+    previous: &AppSettings,
+    mut result: SettingsSaveTransactionResult,
+    sync: impl FnOnce(&AppSettings, &[Provider]) -> Vec<String>,
+) -> SettingsSaveTransactionResult {
+    if !result.applied {
+        return result;
+    }
+    let settings = &result.config.settings;
+    let changed = Provider::ALL
+        .into_iter()
+        .filter(|&client| {
+            let enabled = settings.mcp_client_enabled(client);
+            previous.mcp_client_enabled(client) != enabled && (!result.recovery_pending || !enabled)
+        })
+        .collect::<Vec<_>>();
+    if changed.is_empty() {
+        return result;
+    }
+    let errors = sync(settings, &changed);
+    if !errors.is_empty() {
+        if !result.status.is_empty() {
+            result.status.push(' ');
+        }
+        result.status.push_str("Could not update MCP settings. ");
+        result.status.push_str(&errors.join(" "));
+    }
+    result
 }
 
 /// Use the same quiescence, journal and recovery protocol for AppKit's serial command worker.
@@ -1492,6 +1593,29 @@ mod tests {
         }
     }
 
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn mcp_registration_follows_only_committed_client_changes() {
+        use crate::macos_mcp_clients::Provider;
+        let before = AppSettings::default();
+        let mut saved = clean_settings_result(false);
+        saved.config.settings.mcp_cursor_enabled = false;
+        let r = super::sync_changed_mcp_clients(&before, saved.clone(), |settings, clients| {
+            assert_eq!(clients, [Provider::Cursor]);
+            assert!(!settings.mcp_cursor_enabled);
+            vec!["Cursor: configuration is read-only.".into()]
+        });
+        assert!(r.applied && !r.config.settings.mcp_cursor_enabled);
+        assert!(r.status.contains("Cursor"));
+        let never = |_: &AppSettings, _: &[Provider]| panic!("unexpected registration");
+        super::sync_changed_mcp_clients(&saved.config.settings, saved.clone(), never);
+        saved.applied = false;
+        super::sync_changed_mcp_clients(&before, saved.clone(), never);
+        let mut recovering = clean_settings_result(false);
+        recovering.recovery_pending = true;
+        super::sync_changed_mcp_clients(&saved.config.settings, recovering, never);
+    }
+
     fn pending_save(
         receiver: std::sync::mpsc::Receiver<SettingsSaveCompletion>,
         requested_settings: AppSettings,
@@ -1986,6 +2110,10 @@ mod tests {
         latest.show_menu_diagnostics = true;
         latest.close_connection_center_after_connect = false;
         latest.require_password_prompt_focus = true;
+        #[cfg(target_os = "macos")]
+        {
+            latest.mcp_cursor_enabled = false;
+        }
         latest.use_keyring = true;
 
         let mut authoritative = requested.clone();
@@ -2004,6 +2132,8 @@ mod tests {
         assert!(rebased.show_menu_diagnostics);
         assert!(!rebased.close_connection_center_after_connect);
         assert!(rebased.require_password_prompt_focus);
+        #[cfg(target_os = "macos")]
+        assert!(!rebased.mcp_cursor_enabled);
         assert!(rebased.use_keyring);
         assert_eq!(rebased.poll_interval_secs, FIXED_POLL_INTERVAL_SECS);
     }

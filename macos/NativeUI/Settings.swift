@@ -57,13 +57,14 @@ final class SettingsController: NSViewController {
     }
 
     private enum Section: Int, CaseIterable {
-        case system, windowsApp, security, twoFactor
+        case system, windowsApp, security, integrations, twoFactor
 
         var title: String {
             switch self {
             case .system: return "System"
             case .windowsApp: return "Windows App"
             case .security: return "Security"
+            case .integrations: return "Integrations"
             case .twoFactor: return "2FA"
             }
         }
@@ -71,6 +72,7 @@ final class SettingsController: NSViewController {
 
     private enum Preference: Int, CaseIterable {
         case openAtLogin, hideWindow, hideMenuIcon, diagnostics, closeDeviceList, useKeychain, requirePromptFocus
+        case codex, cursor, claudeCode, t3Code, hermes
 
         var key: String {
             switch self {
@@ -81,8 +83,21 @@ final class SettingsController: NSViewController {
             case .closeDeviceList: return "close_connection_center_after_connect"
             case .useKeychain: return "use_keyring"
             case .requirePromptFocus: return "require_password_prompt_focus"
+            case .codex: return "mcp_codex_enabled"
+            case .cursor: return "mcp_cursor_enabled"
+            case .claudeCode: return "mcp_claude_code_enabled"
+            case .t3Code: return "mcp_t3_code_enabled"
+            case .hermes: return "mcp_hermes_enabled"
             }
         }
+
+        static let clients: [(id: String, title: String, preference: Preference)] = [
+            ("claude-code", "Claude Code", .claudeCode),
+            ("codex", "Codex", .codex),
+            ("cursor", "Cursor", .cursor),
+            ("hermes", "Hermes", .hermes),
+            ("t3-code", "T3 Code", .t3Code)
+        ]
     }
 
     private enum TelegramAction: String {
@@ -116,6 +131,25 @@ final class SettingsController: NSViewController {
     private var storageReady = true
     private var controlsClosing = false
     private let preview: Bool
+    private let pasteboard: NSPasteboard
+    private var detectedClients: Set<String>?
+    private var clientDiscoveryVisit: Int?
+    private lazy var copyMCPButton: NativeActionButton = {
+        let label = "Copy MCP configuration"
+        let button = NativeActionButton(title: "", target: self, action: #selector(copyMCPConfiguration(_:)))
+        button.image = NSImage(systemSymbolName: "doc.on.doc", accessibilityDescription: nil)
+        button.imagePosition = .imageOnly
+        button.bezelStyle = .recessed
+        button.showsBorderOnlyWhileMouseInside = true
+        button.contentTintColor = NativeTheme.muted
+        button.toolTip = label
+        button.setNativeAccessibilityLabel(label)
+        NSLayoutConstraint.activate([
+            button.widthAnchor.constraint(equalToConstant: 30),
+            button.heightAnchor.constraint(equalToConstant: 30)
+        ])
+        return button
+    }()
     private var section: Section = .system
     private var phone = ["title": "Checking…", "detail": "iPhone connection", "action": "Connect iPhone…"]
     private var telegramState = "checking"
@@ -146,8 +180,9 @@ final class SettingsController: NSViewController {
     private var offsets: [Section: NSPoint] = [:]
     private var controlsByID: [NSUserInterfaceItemIdentifier: NSControl] = [:]
 
-    init(config: [String: Any], preview: Bool = false) {
+    init(config: [String: Any], preview: Bool = false, pasteboard: NSPasteboard = .general) {
         self.preview = preview
+        self.pasteboard = pasteboard
         super.init(nibName: nil, bundle: nil)
         refresh(config: config)
         NativeCore.flushSettings = { [weak self] in self?.flushPreferences() }
@@ -162,7 +197,7 @@ final class SettingsController: NSViewController {
         let frozen = !ready && (!pendingPreferences.isEmpty || !storageReady)
         let next = Set(Preference.allCases.filter { key in
             if frozen { return pendingPreferences[key]?.value ?? enabled.contains(key) }
-            return settings[key.key] as? Bool == true
+            return (settings[key.key] as? Bool) ?? Preference.clients.contains { $0.preference == key }
         })
         let reason = config["_storageReason"] as? String ?? recoveryHint
         guard next != enabled || storageReady != ready || (!ready && reason != recoveryHint)
@@ -223,6 +258,26 @@ final class SettingsController: NSViewController {
     }
 
     func becameVisible() {
+        if section == .integrations {
+            guard !NativeCore.closing, clientDiscoveryVisit != pageVisit else { return }
+            let visit = pageVisit
+            clientDiscoveryVisit = visit
+            NativeCore.request(["op": "settings.mcpClients"]) { [weak self] result in
+                guard let self, self.pageVisit == visit, self.section == .integrations else { return }
+                switch result {
+                case .success(let reply):
+                    let clients = (reply["clients"] as? [String]).map { Set($0) }
+                    if self.detectedClients != clients {
+                        self.detectedClients = clients
+                        self.show(.integrations)
+                    }
+                    if let status = reply["status"] as? String, !status.isEmpty { self.onStatus?(status) }
+                case .failure(let error):
+                    self.onStatus?(error.localizedDescription)
+                }
+            }
+            return
+        }
         guard section == .twoFactor, !twoFactorVisible else { return }
         twoFactorVisible = true
         checkServices()
@@ -324,6 +379,35 @@ final class SettingsController: NSViewController {
                 row(.requirePromptFocus, "Only autofill when Windows App is in front",
                     "When off, AutoLogin can fill a verified password prompt while you work in another app.")
             ])
+        case .integrations:
+            let server = NSStackView(views: [text("Local MCP server"), text("Starts when a client connects.", small: true)])
+            server.orientation = .vertical
+            server.alignment = .leading
+            server.spacing = 4
+            copyMCPButton.isEnabled = !NativeCore.closing
+            identify(copyMCPButton, as: "copyMCPConfiguration")
+            let header = NSStackView(views: [server, NSView(), copyMCPButton])
+            header.alignment = .centerY
+            header.edgeInsets = NSEdgeInsets(top: cardInset, left: 0, bottom: cardInset, right: 4)
+            var rows: [NSView] = [header]
+            if let detectedClients {
+                var missing: [String] = []
+                for client in Preference.clients {
+                    if detectedClients.contains(client.id) {
+                        rows.append(row(client.preference, client.title, "Automatically configure AutoLogin in " + client.title + "."))
+                    } else {
+                        missing.append(client.title)
+                    }
+                }
+                if !missing.isEmpty {
+                    let label = text("Supported apps not found on this Mac: " + missing.joined(separator: ", "), small: true)
+                    label.identifier = NSUserInterfaceItemIdentifier("missingMCPClients")
+                    let footer = NSStackView(views: [label])
+                    footer.edgeInsets = NSEdgeInsets(top: cardInset, left: 0, bottom: cardInset, right: 4)
+                    rows.append(footer)
+                }
+            }
+            addCard(rows)
         case .twoFactor:
             if !updateServices {
                 addHeading("DEVICES")
@@ -617,6 +701,17 @@ final class SettingsController: NSViewController {
         button.applyStyle(.secondary)
         button.setContentHuggingPriority(.required, for: .horizontal)
         return button
+    }
+
+    @objc private func copyMCPConfiguration(_ sender: NSButton) {
+        guard isCurrent(sender), !NativeCore.closing, let executable = Bundle.main.executableURL else { return }
+        let server: [String: Any] = ["command": executable.path, "args": ["--mcp"]]
+        let config = ["mcpServers": ["windows-app-autologin": server]]
+        guard let data = try? JSONSerialization.data(withJSONObject: config,
+            options: [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]) else { return }
+        pasteboard.clearContents()
+        let copied = pasteboard.setString(String(decoding: data, as: UTF8.self), forType: .string)
+        onStatus?(copied ? "MCP configuration copied" : "Could not copy MCP configuration.")
     }
 
     private func identify(_ control: NSControl, as key: String) {

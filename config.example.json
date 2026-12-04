@@ -7,6 +7,11 @@
     "show_menu_diagnostics": false,
     "close_connection_center_after_connect": true,
     "require_password_prompt_focus": false,
+    "mcp_codex_enabled": true,
+    "mcp_cursor_enabled": true,
+    "mcp_claude_code_enabled": true,
+    "mcp_t3_code_enabled": true,
+    "mcp_hermes_enabled": true,
     "use_keyring": true
   }
 }

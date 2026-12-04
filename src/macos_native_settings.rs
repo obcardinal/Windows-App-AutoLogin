@@ -112,6 +112,11 @@ pub(crate) fn handle(command: &Value) -> Result<Value> {
                         draft.close_connection_center_after_connect = value
                     }
                     "require_password_prompt_focus" => draft.require_password_prompt_focus = value,
+                    "mcp_codex_enabled" => draft.mcp_codex_enabled = value,
+                    "mcp_cursor_enabled" => draft.mcp_cursor_enabled = value,
+                    "mcp_claude_code_enabled" => draft.mcp_claude_code_enabled = value,
+                    "mcp_t3_code_enabled" => draft.mcp_t3_code_enabled = value,
+                    "mcp_hermes_enabled" => draft.mcp_hermes_enabled = value,
                     "use_keyring" => draft.use_keyring = value,
                     _ => bail!("Unknown AutoLogin setting."),
                 }
@@ -126,6 +131,19 @@ pub(crate) fn handle(command: &Value) -> Result<Value> {
                 require_recovery_confirmation(&mut response);
             }
             Ok(response)
+        }
+        "settings.mcpClients" => {
+            let clients = crate::macos_mcp_clients::Provider::detected();
+            let current = crate::read_full_ui_config()?;
+            let warnings = if current.storage_recovery_ready {
+                crate::macos_client_registration::sync(&current.config.settings, &clients, &clients)
+            } else {
+                Vec::new()
+            };
+            Ok(json!({
+                "clients": clients.iter().map(|client| client.key()).collect::<Vec<_>>(),
+                "status": warnings.join(" ")
+            }))
         }
         "settings.phone" => Ok(crate::macos_native_phone::summary()),
         "settings.telegram.check" => {

@@ -352,7 +352,7 @@ fn clear_errno() {
 }
 
 #[cfg(target_os = "macos")]
-fn process_executable_path(pid: i32) -> anyhow::Result<Option<PathBuf>> {
+pub(crate) fn process_executable_path(pid: i32) -> anyhow::Result<Option<PathBuf>> {
     let mut buffer = vec![0_u8; libc::PROC_PIDPATHINFO_MAXSIZE as usize];
     let buffer_len = buffer
         .len()

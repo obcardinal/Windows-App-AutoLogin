@@ -212,6 +212,16 @@ pub struct AppSettings {
     /// Require the macOS credential prompt to be frontmost for autofill.
     #[serde(skip_serializing_if = "is_false")]
     pub require_password_prompt_focus: bool,
+    #[serde(skip_serializing_if = "is_true")]
+    pub mcp_codex_enabled: bool,
+    #[serde(skip_serializing_if = "is_true")]
+    pub mcp_cursor_enabled: bool,
+    #[serde(skip_serializing_if = "is_true")]
+    pub mcp_claude_code_enabled: bool,
+    #[serde(skip_serializing_if = "is_true")]
+    pub mcp_t3_code_enabled: bool,
+    #[serde(skip_serializing_if = "is_true")]
+    pub mcp_hermes_enabled: bool,
     pub use_keyring: bool,
 }
 
@@ -225,7 +235,41 @@ impl Default for AppSettings {
             show_menu_diagnostics: false,
             close_connection_center_after_connect: true,
             require_password_prompt_focus: false,
+            mcp_codex_enabled: true,
+            mcp_cursor_enabled: true,
+            mcp_claude_code_enabled: true,
+            mcp_t3_code_enabled: true,
+            mcp_hermes_enabled: true,
             use_keyring: true,
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl AppSettings {
+    pub(crate) fn mcp_client_enabled(&self, client: crate::macos_mcp_clients::Provider) -> bool {
+        use crate::macos_mcp_clients::Provider;
+        match client {
+            Provider::Codex => self.mcp_codex_enabled,
+            Provider::Cursor => self.mcp_cursor_enabled,
+            Provider::ClaudeCode => self.mcp_claude_code_enabled,
+            Provider::T3Code => self.mcp_t3_code_enabled,
+            Provider::Hermes => self.mcp_hermes_enabled,
+        }
+    }
+
+    pub(crate) fn set_mcp_client_enabled(
+        &mut self,
+        client: crate::macos_mcp_clients::Provider,
+        enabled: bool,
+    ) {
+        use crate::macos_mcp_clients::Provider;
+        match client {
+            Provider::Codex => self.mcp_codex_enabled = enabled,
+            Provider::Cursor => self.mcp_cursor_enabled = enabled,
+            Provider::ClaudeCode => self.mcp_claude_code_enabled = enabled,
+            Provider::T3Code => self.mcp_t3_code_enabled = enabled,
+            Provider::Hermes => self.mcp_hermes_enabled = enabled,
         }
     }
 }

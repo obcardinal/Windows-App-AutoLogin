@@ -1,3 +1,5 @@
+#[cfg(target_os = "macos")]
+use crate::macos_mcp_clients::Provider;
 use crate::models::MonitorControlState;
 use std::path::{Path, PathBuf};
 #[cfg(any(target_os = "macos", target_os = "windows"))]
@@ -96,6 +98,14 @@ const IPC_COMMAND_CHECK_FOR_UPDATES: &str = "updates:check";
 #[cfg(target_os = "macos")]
 const IPC_COMMAND_PREPARE_IPHONE_WIFI: &str = "iphone:prepare-wifi";
 #[cfg(target_os = "macos")]
+const IPC_COMMAND_MCP_LIST: &str = "mcp:list";
+#[cfg(target_os = "macos")]
+const IPC_COMMAND_MCP_STATUS: &str = "mcp:status";
+#[cfg(target_os = "macos")]
+const IPC_COMMAND_MCP_ENTER: &str = "mcp:enter:";
+#[cfg(target_os = "macos")]
+const MAX_MCP_REPLY_BYTES: u64 = 2 * crate::storage::MAX_CONFIG_FILE_BYTES;
+#[cfg(target_os = "macos")]
 const IPC_COMMAND_REMEMBER_VM_WINDOW: &str = "vm:r:";
 #[cfg(target_os = "macos")]
 const IPC_COMMAND_BEGIN_VM_CAPTURE: &str = "vm:begin:";
@@ -184,6 +194,15 @@ pub(crate) enum LocalIpcCommand {
     #[cfg(target_os = "macos")]
     PrepareIphoneWifi,
     #[cfg(target_os = "macos")]
+    McpListAccounts(Option<Provider>),
+    #[cfg(target_os = "macos")]
+    McpStatus(Provider),
+    #[cfg(target_os = "macos")]
+    McpEnter {
+        client: Option<Provider>,
+        account_id: uuid::Uuid,
+    },
+    #[cfg(target_os = "macos")]
     BeginVmWindowCapture {
         token: uuid::Uuid,
     },
@@ -213,7 +232,40 @@ pub(crate) struct PeerLocalIpcCommand {
 }
 
 #[cfg(target_os = "macos")]
+#[derive(Debug, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct McpAccount {
+    pub(crate) id: String,
+    pub(crate) email: String,
+}
+
+#[cfg(target_os = "macos")]
+#[derive(Debug, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+pub(crate) enum McpResponse {
+    Accounts(Vec<McpAccount>),
+    Accepted,
+}
+
+#[cfg(target_os = "macos")]
+type McpReply = Result<McpResponse, crate::macos_mcp::McpError>;
+
+#[cfg(target_os = "macos")]
 impl PeerLocalIpcCommand {
+    pub(crate) fn reply_mcp(mut self, result: McpReply) -> anyhow::Result<()> {
+        let mut stream = self
+            .acknowledgement
+            .take()
+            .ok_or_else(|| anyhow::anyhow!("macOS local IPC reply stream is missing"))?;
+        let bytes = serde_json::to_vec(&result)?;
+        anyhow::ensure!(
+            bytes.len() as u64 <= MAX_MCP_REPLY_BYTES,
+            "MCP reply too large"
+        );
+        stream.write_all(&bytes)?;
+        stream.shutdown(Shutdown::Write)?;
+        Ok(())
+    }
+
     pub(crate) fn acknowledge(mut self) -> anyhow::Result<()> {
         let mut stream = self
             .acknowledgement
@@ -509,7 +561,11 @@ fn acquire_named_file_lock(
         if error.raw_os_error() == Some(libc::EWOULDBLOCK)
             || error.raw_os_error() == Some(libc::EAGAIN)
         {
-            anyhow::bail!("{}", already_running_message);
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::WouldBlock,
+                already_running_message.to_owned(),
+            )
+            .into());
         }
         return Err(error.into());
     }
@@ -553,7 +609,11 @@ pub(crate) fn try_lock_telegram_link() -> anyhow::Result<std::fs::File> {
 pub(crate) fn acquire_desktop_launch_lock() -> anyhow::Result<std::fs::File> {
     let root = lock_root()?;
     prepare_lock_root(&root)?;
-    acquire_named_file_lock(&root, "desktop-launch", "Another desktop is already opening.")
+    acquire_named_file_lock(
+        &root,
+        "desktop-launch",
+        "Another desktop is already opening.",
+    )
 }
 
 fn prepare_lock_root(root: &Path) -> std::io::Result<()> {
@@ -1471,10 +1531,7 @@ fn send_local_ipc_command(command: &str) -> anyhow::Result<()> {
 }
 
 #[cfg(target_os = "macos")]
-fn send_local_ipc_command_with_ack_timeout(
-    command: &str,
-    acknowledgement_timeout: Duration,
-) -> anyhow::Result<()> {
+fn open_local_ipc_request(command: &str) -> anyhow::Result<UnixStream> {
     let socket_path = ipc_socket_path()?;
     let root = lock_root()?;
     prepare_lock_root(&root)?;
@@ -1486,8 +1543,70 @@ fn send_local_ipc_command_with_ack_timeout(
     let challenge = read_local_ipc_challenge(&mut stream)?;
     stream.write_all(format!("{}:{}\n", challenge, command.trim()).as_bytes())?;
     stream.shutdown(Shutdown::Write)?;
+    Ok(stream)
+}
+
+#[cfg(target_os = "macos")]
+fn send_local_ipc_command_with_ack_timeout(
+    command: &str,
+    acknowledgement_timeout: Duration,
+) -> anyhow::Result<()> {
+    let mut stream = open_local_ipc_request(command)?;
     read_macos_local_ipc_ack(&mut stream, acknowledgement_timeout)?;
     Ok(())
+}
+
+#[cfg(target_os = "macos")]
+fn mcp_request(command: &str, client: Option<Provider>) -> anyhow::Result<McpResponse> {
+    let stream = match client {
+        Some(client) => open_local_ipc_request(&format!("{}:{command}", client.key()))?,
+        None => open_local_ipc_request(command)?,
+    };
+    read_mcp_reply(stream)
+}
+
+#[cfg(target_os = "macos")]
+fn read_mcp_reply(stream: impl Read) -> anyhow::Result<McpResponse> {
+    let mut bytes = Vec::new();
+    stream
+        .take(MAX_MCP_REPLY_BYTES + 1)
+        .read_to_end(&mut bytes)?;
+    anyhow::ensure!(
+        bytes.len() as u64 <= MAX_MCP_REPLY_BYTES,
+        "MCP reply too large"
+    );
+    let reply: McpReply = serde_json::from_slice(&bytes)?;
+    Ok(reply?)
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn mcp_client_enabled(client: Provider) -> anyhow::Result<bool> {
+    match mcp_request(IPC_COMMAND_MCP_STATUS, Some(client)) {
+        Ok(McpResponse::Accepted) => Ok(true),
+        Ok(McpResponse::Accounts(_)) => anyhow::bail!("unexpected MCP status reply"),
+        Err(error) if error.downcast_ref() == Some(&crate::macos_mcp::McpError::Disabled) => {
+            Ok(false)
+        }
+        Err(error) => Err(error),
+    }
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn mcp_list_accounts(client: Option<Provider>) -> anyhow::Result<Vec<McpAccount>> {
+    match mcp_request(IPC_COMMAND_MCP_LIST, client)? {
+        McpResponse::Accounts(accounts) => Ok(accounts),
+        McpResponse::Accepted => anyhow::bail!("unexpected list accounts reply"),
+    }
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn mcp_enter_account(client: Option<Provider>, id: &str) -> anyhow::Result<()> {
+    let id =
+        uuid::Uuid::parse_str(id).map_err(|_| crate::macos_mcp::McpError::AccountUnavailable)?;
+    match mcp_request(&format!("{IPC_COMMAND_MCP_ENTER}{id}"), client)? {
+        McpResponse::Accepted => Ok(()),
+        McpResponse::Accounts(_) => anyhow::bail!("unexpected Enter reply"),
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -1854,6 +1973,24 @@ fn parse_local_ipc_command(message: &str) -> Option<LocalIpcCommand> {
     #[cfg(target_os = "macos")]
     if message == IPC_COMMAND_PREPARE_IPHONE_WIFI {
         return Some(LocalIpcCommand::PrepareIphoneWifi);
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        let (client, command) = message
+            .split_once(':')
+            .and_then(|(key, rest)| Provider::from_key(key).map(|p| (Some(p), rest)))
+            .unwrap_or((None, message));
+        if command == IPC_COMMAND_MCP_LIST {
+            return Some(LocalIpcCommand::McpListAccounts(client));
+        }
+        if command == IPC_COMMAND_MCP_STATUS {
+            return client.map(LocalIpcCommand::McpStatus);
+        }
+        if let Some(id) = command.strip_prefix(IPC_COMMAND_MCP_ENTER) {
+            let account_id = uuid::Uuid::parse_str(id).ok()?;
+            return Some(LocalIpcCommand::McpEnter { client, account_id });
+        }
     }
 
     #[cfg(target_os = "macos")]
@@ -3801,6 +3938,82 @@ mod tests {
                 .unwrap();
         assert!(commit < reject_without_ack);
         assert!(reject_without_ack < acknowledge);
+    }
+
+    #[cfg(all(target_os = "macos", unix))]
+    #[test]
+    fn mcp_ipc_roundtrips_the_selected_account_and_typed_reply() {
+        let account_id = uuid::Uuid::new_v4();
+        let (server, mut client) = UnixStream::pair().unwrap();
+        let send = std::thread::spawn(move || {
+            let challenge = read_local_ipc_challenge(&mut client).unwrap();
+            writeln!(client, "{challenge}:{IPC_COMMAND_MCP_ENTER}{account_id}").unwrap();
+            client.shutdown(Shutdown::Write).unwrap();
+            read_mcp_reply(client).unwrap()
+        });
+        let command = local_ipc_command_from_validated_stream(server, std::process::id())
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            command.command,
+            LocalIpcCommand::McpEnter {
+                client: None,
+                account_id
+            }
+        );
+        command.reply_mcp(Ok(McpResponse::Accepted)).unwrap();
+        assert_eq!(send.join().unwrap(), McpResponse::Accepted);
+        assert_eq!(
+            parse_local_ipc_command("mcp:list"),
+            Some(LocalIpcCommand::McpListAccounts(None))
+        );
+        for client in Provider::ALL {
+            assert_eq!(
+                parse_local_ipc_command(&format!("{}:mcp:status", client.key())),
+                Some(LocalIpcCommand::McpStatus(client))
+            );
+            assert_eq!(
+                parse_local_ipc_command(&format!("{}:mcp:list", client.key())),
+                Some(LocalIpcCommand::McpListAccounts(Some(client)))
+            );
+            assert_eq!(
+                parse_local_ipc_command(&format!("{}:mcp:enter:{account_id}", client.key())),
+                Some(LocalIpcCommand::McpEnter {
+                    client: Some(client),
+                    account_id
+                })
+            );
+            assert_eq!(
+                parse_local_ipc_command(&format!("{}:settings:bootstrap", client.key())),
+                None
+            );
+        }
+        assert_eq!(parse_local_ipc_command("unknown:mcp:list"), None);
+        assert_eq!(parse_local_ipc_command("mcp:status"), None);
+        assert_eq!(parse_local_ipc_command("unknown:mcp:status"), None);
+        assert_eq!(parse_local_ipc_command("mcp:list:extra"), None);
+        assert_eq!(
+            parse_local_ipc_command("mcp:enter:someone@example.com"),
+            None
+        );
+        assert_eq!(
+            parse_local_ipc_command(&format!("mcp:enter:{account_id}:other")),
+            None
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn mcp_ipc_preserves_denial_and_rejects_an_oversized_response() {
+        let disabled: McpReply = Err(crate::macos_mcp::McpError::Disabled);
+        let wire = serde_json::to_vec(&disabled).unwrap();
+        let error = read_mcp_reply(wire.as_slice()).unwrap_err();
+        assert_eq!(
+            error.downcast_ref(),
+            Some(&crate::macos_mcp::McpError::Disabled)
+        );
+        let oversized = std::io::repeat(b' ').take(MAX_MCP_REPLY_BYTES + 1);
+        assert!(read_mcp_reply(oversized).is_err());
     }
 
     #[cfg(all(target_os = "macos", unix))]

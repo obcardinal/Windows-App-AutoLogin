@@ -47,6 +47,22 @@ While AutoLogin is running, press the shortcut from any app to open the linked d
 
 When a new remote desktop connects, AutoLogin closes the Windows App device list. Your desktop stays open, and you can reopen the list at any time. To keep the list open after every connection, turn off **Settings → Windows App → Close device list after connecting**.
 
+### Open a desktop from an AI client
+
+On macOS, ask a connected AI client to open a linked desktop by company name. For example, if the account is with the fictional company Contoso, ask “Open Contoso.”
+
+The client looks up your available accounts and matches the company name to an email domain. If one account matches, it can open that desktop just like **Enter** in Accounts. If several match, tell the client which one you mean. You can also ask “Which Windows App accounts can I open?” to see the list.
+
+Keep AutoLogin running. On launch it registers its local MCP server for installed **Claude Code**, **Codex**, **Cursor**, **Hermes**, and **T3 Code** clients. Each integration is enabled by default. **Settings → Integrations** shows the clients AutoLogin found. Open this section after installing another client to connect it.
+
+**T3 Code** uses the MCP profile of its local Codex, Claude Code, or Cursor provider. The T3 Code switch controls access from T3 chats independently of the standalone client. After a change, open a new chat or choose **Restart agent session** in T3 Code.
+
+**Hermes** uses the active local Hermes Agent profile. On a fresh Mac, finish **Hermes Setup** and reopen **Integrations** so AutoLogin can register with the profile Hermes created. Start a new Hermes session to load its tools.
+
+If the client asks you to enable the server or approve a tool call, use its built-in controls. For another client that accepts `mcpServers` JSON, click the copy icon beside **Local MCP server** in **Settings → Integrations**.
+
+The client uses `list_accounts` to get the email and ID of each enabled account with a linked desktop, then calls `enter_account` with the selected ID. Passwords and two-factor codes stay out of MCP responses. Turning off a client stops its tool calls, including from existing sessions. A shared profile keeps its registration while another enabled client needs it.
+
 ### Reconnect to a locked desktop
 
 Choose a desktop under **Connection → VM device**. AutoLogin fills in **Remote PC** from the saved device or reads it from the open VM automatically. It also checks when you open an account that has a selected VM but no address. If the desktop is disconnected, connect it in Windows App and select it again. Reconnect uses this address to distinguish between accounts. With one account, the address is optional.

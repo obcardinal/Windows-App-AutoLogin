@@ -480,7 +480,7 @@ enum NativeCore {
             let writesConfig = isAccountTransaction || op == "accounts.setEnabled" || op == "settings.set"
             let queue: DispatchQueue
             switch op {
-            case _ where writesConfig, "accounts.list", "settings.read": queue = configWorker
+            case _ where writesConfig, "accounts.list", "settings.read", "settings.mcpClients": queue = configWorker
             case "monitor": queue = monitorWorker
             case "status": queue = statusWorker
             case "accounts.remotePC": queue = remotePCWorker

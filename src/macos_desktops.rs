@@ -194,7 +194,10 @@ impl DesktopLaunch {
     }
 
     pub(crate) fn open_and_check_preparation(&self) -> Result<bool> {
-        let _launch_lock = crate::single_instance::acquire_desktop_launch_lock()?;
+        self.open_with_lock(crate::single_instance::acquire_desktop_launch_lock()?)
+    }
+
+    pub(crate) fn open_with_lock(&self, _launch_lock: std::fs::File) -> Result<bool> {
         let account = &self.account;
         let capture = EnterWindowCapture::for_account(account);
         let focus = |title: &str| {

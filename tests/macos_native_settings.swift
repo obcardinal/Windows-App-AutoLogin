@@ -5,6 +5,7 @@ import AppKit
 private final class Fixture: @unchecked Sendable {
     static let shared = Fixture()
     static let deviceName = String(repeating: "Long device name ", count: 8) + "iPhone"
+    static let codexRegistrationFailure = "Could not update the Codex connection."
     let phone = DispatchSemaphore(value: 0)
     let save = DispatchSemaphore(value: 0)
     let begin = DispatchSemaphore(value: 0)
@@ -19,6 +20,13 @@ private final class Fixture: @unchecked Sendable {
     private var savedPreferences: [String: Bool]?
     private var pendingLinkScenario = false
     private var failSettingsRead = false
+    private var mcpClients: [String] = ["codex"]
+
+    func setMCPClients(_ clients: [String]) {
+        lock.lock()
+        mcpClients = clients
+        lock.unlock()
+    }
 
     func failNextSettingsSaveAndRead() {
         lock.lock()
@@ -65,11 +73,13 @@ private final class Fixture: @unchecked Sendable {
         lock.lock()
         calls.append(command)
         let pendingLink = pendingLinkScenario
+        let clients = mcpClients
         let readFailed = failSettingsRead && (op == "settings.set" || op == "settings.read")
         if op == "settings.read" { failSettingsRead = false }
         lock.unlock()
         if readFailed { return ["error": "Could not read the saved settings."] }
         switch op {
+        case "settings.mcpClients": return ["clients": clients]
         case "settings.phone":
             if pendingLink { return ["title": "Fixture phone", "action": "Connect iPhone…"] }
             let read = requests(op).count
@@ -82,7 +92,10 @@ private final class Fixture: @unchecked Sendable {
         case "settings.set":
             if config() != nil {
                 precondition(save.wait(timeout: .now() + 10) == .success)
-                return ["config": config(applying: command["values"] as! [String: Bool])!]
+                let values = command["values"] as! [String: Bool]
+                var response: [String: Any] = ["config": config(applying: values)!]
+                if values["mcp_codex_enabled"] == false { response["status"] = Self.codexRegistrationFailure }
+                return response
             }
             if (command["values"] as? [String: Bool])?["use_keyring"] == false {
                 return ["config": ["settings": [:], "_storageReady": false, "_storageReason": "Recovery pending"],
@@ -310,7 +323,7 @@ struct SettingsTest {
 
         controller.pollPhoneSummary()
         precondition(test.requests("settings.phone").isEmpty)
-        section(3)
+        section(picker.segmentCount - 1)
         wait("Phone and Telegram probes should run independently") {
             !test.requests("settings.phone").isEmpty && button("Link Telegram…")?.isEnabled == true
         }
@@ -382,10 +395,10 @@ struct SettingsTest {
         precondition(launches == 0)
 
         // Returning checks authoritative state. A failed poll preserves the pending actions and Retry.
-        section(3)
+        section(picker.segmentCount - 1)
         wait("New visit checks the link") { button("Cancel") != nil && test.requests("settings.telegram.check").count == 2 }
         section(0)
-        section(3)
+        section(picker.segmentCount - 1)
         wait("Returning refreshes without opening a previous visit's link") {
             test.requests("settings.telegram.check").count == 3 && button("Open Telegram")?.isEnabled == true
         }
@@ -555,6 +568,7 @@ struct SettingsTest {
         click(button("Sign-in details…")!)
         precondition(clickedPage == "details")
         verifyPresentationDoesNotHoldConfigOrClose(test)
+        verifyDetectedMCPClients(test)
         verifyCoalescingBehindAccounts(test)
         verifyTransientSettingsRead(test)
         verifyPressDuringSettingsReload(test)
@@ -636,7 +650,7 @@ struct SettingsTest {
         window.contentView = view
         defer { withExtendedLifetime(window) {} }
         let picker = elements(view, NSSegmentedControl.self)[0]
-        picker.selectedSegment = 3
+        picker.selectedSegment = picker.segmentCount - 1
         precondition(picker.sendAction(picker.action, to: picker.target))
         wait("Pending Telegram link and device summary are visible") {
             elements(view, NSButton.self).contains { $0.title == "Open Telegram" } &&
@@ -717,15 +731,79 @@ struct SettingsTest {
         }
     }
 
+    private static func verifyDetectedMCPClients(_ test: Fixture) {
+        let config: [String: Any] = ["settings": ["mcp_enabled": false, "mcp_cursor_enabled": false]]
+        let controller = SettingsController(config: config)
+        let view = controller.view
+        let window = attachToUnorderedWindow(view)
+        defer { withExtendedLifetime(window) {} }
+        let picker = elements(view, NSSegmentedControl.self)[0]
+        func select(_ index: Int) {
+            picker.selectedSegment = index
+            precondition(picker.sendAction(picker.action, to: picker.target))
+        }
+        let allClients = [("codex", "Codex"), ("cursor", "Cursor"), ("claude-code", "Claude Code"),
+                          ("t3-code", "T3 Code"), ("hermes", "Hermes")]
+        let allIDs = allClients.map { $0.0 }
+        for clients in [[], ["cursor"], ["t3-code", "hermes"], Array(allIDs.dropLast()), allIDs] {
+            test.setMCPClients(clients)
+            let reads = test.requests("settings.mcpClients").count
+            select(3)
+            if clients.isEmpty {
+                precondition(!elements(view, NSTextField.self).contains { $0.identifier?.rawValue == "missingMCPClients" })
+            }
+            wait("MCP clients detected") {
+                test.requests("settings.mcpClients").count == reads + 1 && NativeCore.pending == 0
+            }
+            controller.becameVisible()
+            controller.refresh(config: config)
+            precondition(NativeCore.pending == 0 && test.requests("settings.mcpClients").count == reads + 1)
+            let switches = elements(view, NativeSwitch.self)
+            let installed = allClients.filter { clients.contains($0.0) }.map { $0.1 }.sorted()
+            precondition(switches.map { $0.accessibilityLabel() } == installed)
+            precondition(!switches.contains { $0.identifier?.rawValue == "mcp_enabled" })
+            let labels = elements(view, NSTextField.self).map(\.stringValue)
+            precondition(labels.contains("Local MCP server") && labels.contains("Starts when a client connects."))
+            let missing = allClients.filter { !clients.contains($0.0) }.map { $0.1 }.sorted()
+            let footer = elements(view, NSTextField.self).first { $0.identifier?.rawValue == "missingMCPClients" }
+            if missing.isEmpty {
+                precondition(footer == nil)
+            } else {
+                precondition(footer?.stringValue == "Supported apps not found on this Mac: " + missing.joined(separator: ", "))
+                let cardRows = footer?.superview?.superview as? NSStackView
+                precondition(cardRows?.arrangedSubviews.last === footer?.superview)
+            }
+            for (id, label) in allClients {
+                let toggle = switches.first { $0.accessibilityLabel() == label }
+                if clients.contains(id) {
+                    precondition(toggle?.isEnabled == true && toggle?.state == (id == "cursor" ? .off : .on))
+                } else {
+                    precondition(toggle == nil)
+                }
+            }
+            select(0)
+        }
+        test.setMCPClients(["codex"])
+    }
+
     private static func verifyCoalescingBehindAccounts(_ test: Fixture) {
         for changed in [false, true] {
             test.startAccountWrites()
-            let controller = SettingsController(config: test.config()!)
+            let pasteboard = NSPasteboard.withUniqueName()
+            defer { pasteboard.releaseGlobally() }
+            let controller = SettingsController(config: test.config()!, pasteboard: pasteboard)
+            var status = ""
+            controller.onStatus = { status = $0 }
             NativeCore.didLoadConfig = { [weak controller] in controller?.refresh(config: $0) }
             let view = controller.view
             let window = attachToUnorderedWindow(view)
             defer { withExtendedLifetime(window) {} }
             let picker = elements(view, NSSegmentedControl.self)[0]
+            picker.selectedSegment = 3
+            precondition(picker.sendAction(picker.action, to: picker.target))
+            wait("Codex client row is available") {
+                elements(view, NativeSwitch.self).contains { $0.identifier?.rawValue == "mcp_codex_enabled" }
+            }
             picker.selectedSegment = 2
             precondition(picker.sendAction(picker.action, to: picker.target))
             let priorAccounts = test.requests("accounts.delete").count
@@ -744,6 +822,28 @@ struct SettingsTest {
             for state: NSControl.StateValue in changed ? [.off, .on, .off] : [.off, .on] {
                 toggle.state = state
                 precondition(toggle.sendAction(toggle.action, to: toggle.target))
+            }
+            precondition(picker.label(forSegment: 3) == "Integrations" && picker.label(forSegment: 4) == "2FA")
+            picker.selectedSegment = 3
+            precondition(picker.sendAction(picker.action, to: picker.target))
+            let mcp = elements(view, NativeSwitch.self).first { $0.identifier?.rawValue == "mcp_codex_enabled" }!
+            precondition(mcp.isEnabled && mcp.state == .on)
+            let copy = elements(view, NSButton.self).first { $0.identifier?.rawValue == "copyMCPConfiguration" }!
+            precondition(copy.title.isEmpty && copy.imagePosition == .imageOnly && copy.image != nil)
+            precondition(copy.accessibilityLabel() == "Copy MCP configuration" && copy.toolTip == copy.accessibilityLabel())
+            let header = copy.superview as! NSStackView
+            precondition(header.arrangedSubviews.last === copy)
+            let detail = elements(header, NSTextField.self).first { $0.stringValue == "Starts when a client connects." }!
+            precondition(header.convert(detail.bounds, from: detail).maxX < copy.frame.minX)
+            precondition(copy.sendAction(copy.action, to: copy.target))
+            let data = pasteboard.string(forType: .string)!.data(using: .utf8)!
+            let config = try! JSONSerialization.jsonObject(with: data) as! [String: [String: [String: Any]]]
+            let server = config["mcpServers"]!["windows-app-autologin"]!
+            precondition(server["command"] as? String == Bundle.main.executableURL?.path)
+            precondition(server["args"] as? [String] == ["--mcp"])
+            if changed {
+                mcp.state = .off
+                precondition(mcp.sendAction(mcp.action, to: mcp.target))
             }
             NativeCore.request(["op": "accounts.delete", "id": "second"]) { _ in }
 
@@ -765,13 +865,15 @@ struct SettingsTest {
                     test.requests("settings.set").count == priorSettings + 1
                 }
                 precondition(!closed && test.requests("settings.set").last?["values"] as? [String: Bool]
-                             == ["use_keyring": false, "require_password_prompt_focus": true])
+                             == ["use_keyring": false, "require_password_prompt_focus": true, "mcp_codex_enabled": false])
                 test.save.signal()
             }
             wait("Close drains every accepted change") { closed }
             precondition(test.requests("settings.set").count == priorSettings + (changed ? 1 : 0))
             precondition((test.config()?["settings"] as? [String: Bool])?["use_keyring"] == !changed)
-            precondition(focus.state == (changed ? .on : .off))
+            precondition(focus.state == (changed ? .on : .off) && mcp.state == (changed ? .off : .on))
+            precondition(((test.config()?["settings"] as? [String: Bool])?["mcp_codex_enabled"] ?? true) == !changed)
+            if changed { precondition(status == Fixture.codexRegistrationFailure) }
             NativeCore.cancelDrain()
             withExtendedLifetime(controller) {}
         }

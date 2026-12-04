@@ -113,6 +113,8 @@ public func fixtureRequest(_ bytes: UnsafePointer<UInt8>, _ length: Int,
         let account = command["account"] as! [String: Any]
         savedDrafts.append(account["username"] as! String)
         reply = ["config": ["accounts": [account], "settings": [:], "_storageReady": true]]
+    case "settings.mcpClients":
+        reply = ["clients": []]
     case "settings.phone":
         phoneSummaryReads += 1
         reply = ["title": "Fixture iPhone", "detail": "Connected", "action": "Sign-in details…", "page": "details"]
@@ -577,10 +579,11 @@ private func verifyToolbarForeground() {
     tabs.layoutSubtreeIfNeeded()
     // egui measures the 13pt Inter labels and adds the two 16pt icons, gaps and insets.
     precondition(abs(tabs.bounds.width - 192.2) < 0.1 && tabs.bounds.height == 34)
-    let sections = NativeNavigationControl(labels: ["System", "Windows App", "Security", "2FA"],
+    let sections = NativeNavigationControl(labels: ["System", "Windows App", "Security", "Integrations", "2FA"],
                                            trackingMode: .selectOne, target: nil, action: nil)
     sections.segmentStyle = .capsule
-    precondition(sections.intrinsicContentSize == NSSize(width: 316, height: 34))
+    let integrationsWidth = ceil(NativeTheme.layoutWidth("Integrations", size: 13)) + 24 + 2
+    precondition(sections.intrinsicContentSize == NSSize(width: 316 + integrationsWidth, height: 34))
     let selected = tabs.cell!.accessibilityChildren()![0] as! NSAccessibilityProtocol
     let rect = tabs.convert(window.convertFromScreen(selected.accessibilityFrame()), from: nil)
     for active in [false, true] {
@@ -665,12 +668,14 @@ private func verifyKeyboardNavigation(in app: NSApplication) {
     for _ in 0..<tabs.segmentCount { window.sendFixtureKey(124, "\u{f703}") }
     precondition(window.firstResponder === sections && sections.selectedSegment == 0)
     window.sendFixtureKey(36, "\r")
-    // At the 500-point fixture width, egui's nearest section from Settings is
-    // Windows App; with the additional Diagnose tab the closest is Security.
+    // Adding the Integrations tab changes the section nearest to the toolbar
+    // under egui's directional keyboard navigation at the 500-point fixture width.
     #if WAAL_DIAGNOSTICS
-    precondition(sections.selectedSegment == 2)
+    precondition(sections.label(forSegment: sections.selectedSegment) == "Integrations",
+                 "Nearest section from Diagnose was \(sections.selectedSegment)")
     #else
-    precondition(sections.selectedSegment == 1)
+    precondition(sections.label(forSegment: sections.selectedSegment) == "Security",
+                 "Nearest section from Settings was \(sections.selectedSegment)")
     #endif
     precondition(!window.isVisible && !window.isKeyWindow)
 }

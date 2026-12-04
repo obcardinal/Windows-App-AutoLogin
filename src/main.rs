@@ -43,9 +43,23 @@ pub(crate) mod iphone_sso;
 mod iphone_sso_ui;
 #[cfg(target_os = "macos")]
 pub(crate) mod macos_ax;
+#[cfg(target_os = "macos")]
+mod macos_codex_registration;
+#[cfg(target_os = "macos")]
+mod macos_client_registration;
+#[cfg(target_os = "macos")]
+mod macos_hermes_registration;
+#[cfg(target_os = "macos")]
+mod macos_t3_registration;
+#[cfg(target_os = "macos")]
+mod macos_mcp_clients;
 pub(crate) mod macos_identity;
 #[cfg(target_os = "macos")]
 pub(crate) mod macos_lock_screen;
+#[cfg(target_os = "macos")]
+mod macos_mcp;
+#[cfg(target_os = "macos")]
+mod macos_mcp_supervisor;
 #[cfg(target_os = "macos")]
 mod macos_native_phone;
 #[cfg(target_os = "macos")]
@@ -131,6 +145,9 @@ pub(crate) fn main() -> anyhow::Result<()> {
     #[cfg(target_os = "macos")]
     if let Some(command) = args.first().map(String::as_str) {
         match command {
+            "--mcp" => {
+                return macos_mcp::run(&args[1..]);
+            }
             macos_lock_screen::PREPARE_OCR_ARG => {
                 anyhow::ensure!(args.len() == 1, "OCR preparation takes no arguments.");
                 return macos_lock_screen::prepare_recognition_sample();
@@ -791,7 +808,28 @@ fn load_startup_config_for_session(
     // delayed child from a crashed supervisor could reuse the previous token
     // after the old parent lease disappeared.
     recovery_lease.establish_session(session_token)?;
+    #[cfg(target_os = "macos")]
+    restore_mcp_registrations(&startup.startup);
     Ok(Some(startup))
+}
+
+#[cfg(target_os = "macos")]
+fn restore_mcp_registrations(startup: &StartupConfig) {
+    // Both startup and deferred recovery hold the exclusive settings lease here.
+    if startup.storage_recovery_ready {
+        let clients = macos_mcp_clients::Provider::detected();
+        for error in macos_client_registration::sync(&startup.config.settings, &clients, &clients) {
+            tracing::warn!(%error, "Could not update an MCP client configuration");
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn sync_mcp_registrations(
+    settings: &models::AppSettings,
+    clients: &[macos_mcp_clients::Provider],
+) -> Vec<String> {
+    macos_client_registration::sync(settings, clients, &macos_mcp_clients::Provider::detected())
 }
 
 fn settings_session_token_from_environment() -> anyhow::Result<single_instance::SettingsSessionToken>
@@ -993,9 +1031,9 @@ struct LightweightSupervisor {
     #[cfg(target_os = "macos")]
     desktop_shortcuts: Option<desktop_shortcuts::AccountShortcuts>,
     #[cfg(target_os = "macos")]
-    shortcut_launch: Option<std::thread::JoinHandle<anyhow::Result<bool>>>,
+    desktop_launch: Option<std::thread::JoinHandle<anyhow::Result<bool>>>,
     #[cfg(target_os = "macos")]
-    last_shortcut_launch: Option<Instant>,
+    last_desktop_launch: Option<Instant>,
     #[cfg(target_os = "macos")]
     pending_update_check: bool,
     #[cfg(target_os = "macos")]
@@ -1074,9 +1112,9 @@ impl LightweightSupervisor {
             #[cfg(target_os = "macos")]
             desktop_shortcuts: None,
             #[cfg(target_os = "macos")]
-            shortcut_launch: None,
+            desktop_launch: None,
             #[cfg(target_os = "macos")]
-            last_shortcut_launch: None,
+            last_desktop_launch: None,
             #[cfg(target_os = "macos")]
             pending_update_check: false,
             #[cfg(target_os = "macos")]
@@ -1472,10 +1510,7 @@ impl LightweightSupervisor {
             || self.settings_mutation_active
             || !self.storage_recovery_ready
             || self.storage_recovery_sticky_blocked
-            || self.shortcut_launch.is_some()
-            || self
-                .last_shortcut_launch
-                .is_some_and(|t| t.elapsed() < Duration::from_secs(1))
+            || self.desktop_launch_busy()
         {
             return;
         }
@@ -1488,16 +1523,32 @@ impl LightweightSupervisor {
             return;
         }
         let launch = macos_ax::desktops::DesktopLaunch::for_account(account, &self.config.accounts);
-        match std::thread::Builder::new()
-            .name("shortcut-open-desktop".into())
-            .spawn(move || launch.open_and_check_preparation())
-        {
-            Ok(task) => {
-                self.last_shortcut_launch = Some(Instant::now());
-                self.shortcut_launch = Some(task);
-            }
-            Err(error) => tracing::warn!(%error, "Could not start opening the desktop"),
+        if let Err(error) = self.start_desktop_launch(launch) {
+            tracing::warn!(%error, "Could not start opening the desktop");
         }
+    }
+
+    #[cfg(target_os = "macos")]
+    fn desktop_launch_busy(&self) -> bool {
+        self.desktop_launch.is_some()
+            || self
+                .last_desktop_launch
+                .is_some_and(|t| t.elapsed() < Duration::from_secs(1))
+    }
+
+    #[cfg(target_os = "macos")]
+    fn start_desktop_launch(
+        &mut self,
+        launch: macos_ax::desktops::DesktopLaunch,
+    ) -> anyhow::Result<()> {
+        // Claim the same lock as the Accounts window before accepting the request.
+        let lock = single_instance::acquire_desktop_launch_lock()?;
+        let task = std::thread::Builder::new()
+            .name("open-desktop".into())
+            .spawn(move || launch.open_with_lock(lock))?;
+        self.last_desktop_launch = Some(Instant::now());
+        self.desktop_launch = Some(task);
+        Ok(())
     }
 
     #[cfg(target_os = "macos")]
@@ -1516,19 +1567,19 @@ impl LightweightSupervisor {
             }
         }
         if self
-            .shortcut_launch
+            .desktop_launch
             .as_ref()
             .is_some_and(|task| task.is_finished())
         {
-            match self.shortcut_launch.take().unwrap().join() {
+            match self.desktop_launch.take().unwrap().join() {
                 Ok(Ok(true)) => {
                     self.poll_iphone_preparation(iphone_preparation::Trigger::DesktopConnect)
                 }
                 Ok(Ok(false)) => {}
                 Ok(Err(error)) => {
-                    tracing::warn!(%error, "Could not open the desktop with its shortcut")
+                    tracing::warn!(%error, "Could not open the requested desktop")
                 }
-                Err(_) => tracing::error!("Desktop shortcut launch thread failed"),
+                Err(_) => tracing::error!("Desktop launch thread failed"),
             }
         }
     }
@@ -1575,6 +1626,19 @@ impl LightweightSupervisor {
         };
         let commands = ipc_server.consume_commands();
         for peer_command in commands {
+            #[cfg(target_os = "macos")]
+            if matches!(
+                peer_command.command,
+                single_instance::LocalIpcCommand::McpStatus(_)
+                    | single_instance::LocalIpcCommand::McpListAccounts(_)
+                    | single_instance::LocalIpcCommand::McpEnter { .. }
+            ) {
+                let result = self.handle_mcp_command(peer_command.command);
+                if let Err(error) = peer_command.reply_mcp(result) {
+                    tracing::warn!(%error, "Could not deliver the local MCP response");
+                }
+                continue;
+            }
             if peer_command.command == single_instance::LocalIpcCommand::SettingsBootstrap {
                 let peer_pid = peer_command.peer_pid;
                 if !self.acknowledge_settings_bootstrap_with(peer_pid, || {
@@ -1655,6 +1719,10 @@ impl LightweightSupervisor {
             return false;
         }
         match command {
+            #[cfg(target_os = "macos")]
+            single_instance::LocalIpcCommand::McpStatus(_)
+            | single_instance::LocalIpcCommand::McpListAccounts(_)
+            | single_instance::LocalIpcCommand::McpEnter { .. } => false,
             single_instance::LocalIpcCommand::Activate => self.handle_activation_request(),
             #[cfg(target_os = "macos")]
             single_instance::LocalIpcCommand::CheckForUpdates => {
@@ -3031,8 +3099,17 @@ impl LightweightSupervisor {
     }
 
     fn reload_config_after_settings_with_recovery_lease(&mut self, start_monitor: bool) -> bool {
+        #[cfg(target_os = "macos")]
+        let recovering = !self.storage_recovery_ready;
         self.reload_config_after_settings_with_lease_loader(
-            |_| load_config_with_storage_recovery(),
+            |_| {
+                let startup = load_config_with_storage_recovery();
+                #[cfg(target_os = "macos")]
+                if recovering {
+                    restore_mcp_registrations(&startup);
+                }
+                startup
+            },
             start_monitor,
         )
     }
@@ -3455,6 +3532,12 @@ fn local_ipc_command_authorized(
     settings_child_bootstrapped: bool,
 ) -> bool {
     match command {
+        // The MCP route checks its persisted opt-in independently and cannot dispatch
+        // settings-child, monitor, or other privileged commands.
+        #[cfg(target_os = "macos")]
+        single_instance::LocalIpcCommand::McpStatus(_)
+        | single_instance::LocalIpcCommand::McpListAccounts(_)
+        | single_instance::LocalIpcCommand::McpEnter { .. } => false,
         single_instance::LocalIpcCommand::Activate => true,
         #[cfg(target_os = "macos")]
         single_instance::LocalIpcCommand::CheckForUpdates => true,

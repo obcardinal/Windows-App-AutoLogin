@@ -101,6 +101,8 @@ windows = { version = "0.62", features = [
 eframe = { version = "0.34", default-features = false, features = ["default_fonts", "glow"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
+tempfile = "3.27"
+toml_edit = "0.25.11"
 reqwest = { version = "0.12.28", default-features = false, features = ["blocking", "json", "native-tls"] }
 eframe = { version = "0.34", default-features = false, features = ["accesskit", "default_fonts", "wgpu"] }
 core-foundation = "0.10"
@@ -110,6 +112,8 @@ block2 = "0.6.2"
 objc2-quartz-core = { version = "0.3.2", default-features = false, features = ["std", "CALayer", "CAMetalLayer", "objc2-core-foundation"] }
 objc2-app-kit = { version = "0.3.2", default-features = false, features = ["std", "NSAccessibility", "NSAlert", "NSApplication", "NSAttributedString", "NSButton", "NSColor", "NSControl", "NSEvent", "NSFont", "NSGraphics", "NSImage", "NSParagraphStyle", "NSResponder", "NSScreen", "NSStatusBarButton", "NSStatusItem", "NSText", "NSTextAttachment", "NSView", "NSWindow", "NSWorkspace", "NSRunningApplication", "block2", "libc", "objc2-core-foundation", "objc2-quartz-core"] }
 objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "NSObject", "NSAppleEventDescriptor", "NSAppleEventManager", "NSArray", "NSAttributedString", "NSBundle", "NSCalendar", "NSData", "NSDate", "NSDateFormatter", "NSDictionary", "NSError", "NSGeometry", "NSLocale", "NSProcessInfo", "NSRunLoop", "NSTimeZone", "NSValue", "NSRange", "NSString", "NSURL", "block2", "objc2-core-services"] }
+jsonc-parser = { version = "0.34.0", features = ["cst"] }
+yaml-edit = { version = "0.3.6", default-features = false }
 
 [build-dependencies]
 cc = "1.2"

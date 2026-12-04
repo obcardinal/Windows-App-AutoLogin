@@ -443,6 +443,14 @@ struct StoredAppSettingsWire {
     show_menu_diagnostics: bool,
     close_connection_center_after_connect: bool,
     require_password_prompt_focus: bool,
+    // Older builds stored one opt-in. The local server is now always available.
+    #[serde(rename = "mcp_enabled")]
+    _legacy_mcp_enabled: bool,
+    mcp_codex_enabled: bool,
+    mcp_cursor_enabled: bool,
+    mcp_claude_code_enabled: bool,
+    mcp_t3_code_enabled: bool,
+    mcp_hermes_enabled: bool,
     use_keyring: bool,
     #[serde(rename = "reconnect_delay_secs")]
     _removed_reconnect_delay_secs: u64,
@@ -461,6 +469,12 @@ impl Default for StoredAppSettingsWire {
             close_connection_center_after_connect: AppSettings::default()
                 .close_connection_center_after_connect,
             require_password_prompt_focus: false,
+            _legacy_mcp_enabled: false,
+            mcp_codex_enabled: true,
+            mcp_cursor_enabled: true,
+            mcp_claude_code_enabled: true,
+            mcp_t3_code_enabled: true,
+            mcp_hermes_enabled: true,
             use_keyring: true,
             _removed_reconnect_delay_secs: 2,
             _removed_macos_app_name: None,
@@ -499,6 +513,11 @@ impl From<StoredAppConfigWire> for AppConfig {
                     .settings
                     .close_connection_center_after_connect,
                 require_password_prompt_focus: stored.settings.require_password_prompt_focus,
+                mcp_codex_enabled: stored.settings.mcp_codex_enabled,
+                mcp_cursor_enabled: stored.settings.mcp_cursor_enabled,
+                mcp_claude_code_enabled: stored.settings.mcp_claude_code_enabled,
+                mcp_t3_code_enabled: stored.settings.mcp_t3_code_enabled,
+                mcp_hermes_enabled: stored.settings.mcp_hermes_enabled,
                 use_keyring: stored.settings.use_keyring,
             },
         }
@@ -6067,6 +6086,7 @@ mod tests {
                 "settings":{
                     "poll_interval_secs":60,
                     "reconnect_delay_secs":2,
+                    "mcp_enabled":false,
                     "macos_app_name":"Windows App"
                 }
             }"#,
@@ -6088,6 +6108,11 @@ mod tests {
         assert!(!config.settings.show_menu_diagnostics);
         assert!(config.settings.close_connection_center_after_connect);
         assert!(!config.settings.require_password_prompt_focus);
+        assert!(config.settings.mcp_codex_enabled);
+        assert!(config.settings.mcp_cursor_enabled);
+        assert!(config.settings.mcp_claude_code_enabled);
+        assert!(config.settings.mcp_t3_code_enabled);
+        assert!(config.settings.mcp_hermes_enabled);
         let _ = std::fs::remove_dir_all(root);
     }
 
@@ -6160,7 +6185,15 @@ mod tests {
         assert!(config.settings.close_connection_center_after_connect);
         config.settings.close_connection_center_after_connect = false;
         assert!(!config.settings.require_password_prompt_focus);
+        assert!(config.settings.mcp_codex_enabled);
+        assert!(config.settings.mcp_cursor_enabled);
+        assert!(config.settings.mcp_claude_code_enabled);
+        assert!(config.settings.mcp_t3_code_enabled);
+        assert!(config.settings.mcp_hermes_enabled);
         config.settings.require_password_prompt_focus = true;
+        config.settings.mcp_cursor_enabled = false;
+        config.settings.mcp_t3_code_enabled = false;
+        config.settings.mcp_hermes_enabled = false;
         config.settings.use_keyring = false;
 
         for reconnect in [true, false] {
