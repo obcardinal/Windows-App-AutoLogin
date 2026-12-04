@@ -209,6 +209,9 @@ pub struct AppSettings {
     pub hide_menu_bar_icon: bool,
     pub show_menu_diagnostics: bool,
     pub close_connection_center_after_connect: bool,
+    /// Require the macOS credential prompt to be frontmost for autofill.
+    #[serde(skip_serializing_if = "is_false")]
+    pub require_password_prompt_focus: bool,
     pub use_keyring: bool,
 }
 
@@ -221,6 +224,7 @@ impl Default for AppSettings {
             hide_menu_bar_icon: false,
             show_menu_diagnostics: false,
             close_connection_center_after_connect: true,
+            require_password_prompt_focus: false,
             use_keyring: true,
         }
     }

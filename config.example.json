@@ -6,6 +6,7 @@
     "hide_menu_bar_icon": false,
     "show_menu_diagnostics": false,
     "close_connection_center_after_connect": true,
+    "require_password_prompt_focus": false,
     "use_keyring": true
   }
 }

@@ -14,11 +14,13 @@ If you choose encrypted file storage, AutoLogin encrypts each password with AES-
 
 ### Which window can receive a password
 
-1. **Verify the client.** AutoLogin checks the running application's Microsoft signature and installation path, and locates its foreground credential prompt.
+1. **Verify the client.** AutoLogin checks the running application's Microsoft signature and installation path, then identifies the credential prompt that belongs to it.
 2. **Match the account.** The email shown in the prompt must match exactly one enabled account. Only then does AutoLogin retrieve that account's password. If the email is missing or ambiguous, the prompt stays open for you.
 3. **Verify the field.** Just before entry, AutoLogin rechecks the prompt and the field identified as secure by the operating system. It sends the password directly to the Microsoft client, keeping it out of the clipboard and diagnostic reports.
 
 These checks run on your computer. The Microsoft client handles authentication. [Credential storage implementation](src/storage/mod.rs) · [Autofill checks](src/debug_fill.rs)
+
+On macOS, AutoLogin can fill a verified Windows App password prompt while you work in another app. To make autofill wait until you bring the sign-in window forward, turn on **Settings → Security → Only autofill when Windows App is in front**. This option is off by default.
 
 ## Get started
 
@@ -29,7 +31,7 @@ These checks run on your computer. The Microsoft client handles authentication. 
 
 1. Open AutoLogin. On macOS, grant it **Accessibility** under **System Settings → Privacy & Security** so it can read and fill the sign-in prompt.
 2. In **Accounts**, click **Add Account**. Save the email that Windows App shows at sign-in and the password for that account. To add another account on macOS, click **+** in the table header.
-3. If monitoring is paused, choose **Start Monitor**. Open the remote desktop and leave its sign-in prompt in front. Enable **Settings → System → Open at Login** if you want AutoLogin to start with your computer.
+3. If monitoring is paused, choose **Start Monitor**. Open the remote desktop. On Windows, keep its sign-in prompt in front. Enable **Settings → System → Open at Login** if you want AutoLogin to start with your computer.
 
 On macOS, right-click the menu bar icon and choose **Check for Updates…** to get future releases. If you use v0.4.1 or earlier, install the latest macOS ZIP once to enable this option. When installing the ZIP over a copy named `WindowsAppAutoLogin.app`, quit the app and rename that copy to `Windows App AutoLogin.app` in Applications so Finder can replace it.
 

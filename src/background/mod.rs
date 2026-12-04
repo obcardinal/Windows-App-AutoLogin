@@ -285,6 +285,7 @@ const MACOS_TRANSIENT_FILL_RETRY_DELAY: Duration = Duration::from_millis(250);
 const MACOS_TRANSIENT_FILL_MAX_RETRIES: usize = 2;
 const MACOS_RETRY_REARM_NO_PROMPT_OBSERVATIONS: u8 = 3;
 const MACOS_RETRY_REARM_PROCESS_EXIT_OBSERVATIONS: u8 = 2;
+const MACOS_RETRY_REARM_WINDOW_EXIT_OBSERVATIONS: u8 = 2;
 const MACOS_RETRY_REARM_SHEET_EXIT_OBSERVATIONS: u8 = 3;
 const CONNECTED_POLL_BACKOFF_MAX: Duration = Duration::from_secs(5);
 const UNKNOWN_POLL_BACKOFF_MAX: Duration = Duration::from_secs(3);
@@ -423,6 +424,8 @@ fn safe_status_name(status: &MonitorStatus) -> &'static str {
 fn runtime_config(_settings: &AppSettings) -> Arc<Config> {
     Arc::new(Config {
         macos_app_name: crate::config::TARGET_APP_NAME.to_string(),
+        #[cfg(target_os = "macos")]
+        require_password_prompt_focus: _settings.require_password_prompt_focus,
     })
 }
 
@@ -486,15 +489,16 @@ impl LoginPromptKey {
         }
     }
 
+    fn has_tracked_standalone_window(&self) -> bool {
+        self.prompt_origin == "window" && self.window_handle > 0
+    }
+
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     fn from_verified_context(context: &debug_fill::VerifiedPromptContext) -> Self {
         Self::new(
             context.account_id.clone(),
             context.process_id,
-            #[cfg(target_os = "windows")]
             context.window_handle,
-            #[cfg(not(target_os = "windows"))]
-            0,
             context.window_title.clone(),
             context.prompt_email.clone(),
             context.prompt_origin.clone(),
@@ -560,15 +564,17 @@ fn prompt_retry_is_suppressed(
     })
 }
 
-fn reserve_prompt_retry_suppression(suppression: Option<&PromptRetrySuppression>) -> bool {
+fn reserve_prompt_retry_suppression(
+    suppression: Option<&PromptRetrySuppression>,
+    reserved_at: Instant,
+) -> bool {
     let Some(suppression) = suppression else {
         return true;
     };
-    let now = Instant::now();
     let Ok(mut prompts) = suppression.recent_prompt_attempts.lock() else {
         return false;
     };
-    prompts.insert(suppression.prompt_key.clone(), now);
+    prompts.insert(suppression.prompt_key.clone(), reserved_at);
     true
 }
 
@@ -588,6 +594,33 @@ fn should_retry_macos_transient_fill(
             report.failure_reason.as_deref(),
             Some("pre_password_revalidation_failed" | "fill_failed")
         )
+}
+
+#[cfg(target_os = "macos")]
+fn release_unused_prompt_reservation(
+    suppression: Option<&PromptRetrySuppression>,
+    reserved_at: Instant,
+    report: &FillAttemptReport,
+) -> bool {
+    if report.success
+        || report.failure_reason.as_deref() != Some(debug_fill::MACOS_PROMPT_ELIGIBILITY_CHANGED)
+        || report.field("password_write_state") != Some("not_attempted")
+        || report.field("submit_attempted") != Some("false")
+    {
+        return true;
+    }
+    let Some(suppression) = suppression else {
+        return true;
+    };
+    let Ok(mut prompts) = suppression.recent_prompt_attempts.lock() else {
+        return false;
+    };
+    // A replacement reservation and attempts against other windows retain
+    // their own evidence. The next eligible Monitor observation may start over.
+    if prompts.get(&suppression.prompt_key) == Some(&reserved_at) {
+        prompts.remove(&suppression.prompt_key);
+    }
+    true
 }
 
 fn release_prompt_retry_suppression_after_authenticated_success(
@@ -705,39 +738,68 @@ struct DefinitiveProcessExitTracker {
     consecutive_absence_by_pid: HashMap<i32, u8>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-struct SuppressedSheetEpisode {
-    process_id: i32,
-    parent_window_title: String,
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+enum SuppressedPromptOrigin {
+    Sheet,
+    Window(u32),
 }
 
-impl SuppressedSheetEpisode {
-    fn from_prompt_key(prompt_key: &LoginPromptKey) -> Option<Self> {
-        (prompt_key.prompt_origin == "sheet" && prompt_key.process_id > 0).then(|| Self {
-            process_id: prompt_key.process_id,
-            parent_window_title: prompt_key.window_title.clone(),
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+struct SuppressedPromptEpisode {
+    process_id: i32,
+    parent_window_title: String,
+    origin: SuppressedPromptOrigin,
+}
+
+impl SuppressedPromptEpisode {
+    fn from_prompt_key(key: &LoginPromptKey) -> Option<Self> {
+        if key.process_id <= 0 {
+            return None;
+        }
+        let origin = match key.prompt_origin.as_str() {
+            "sheet" => SuppressedPromptOrigin::Sheet,
+            "window" if key.window_handle > 0 => {
+                SuppressedPromptOrigin::Window(u32::try_from(key.window_handle).ok()?)
+            }
+            _ => return None,
+        };
+        Some(Self {
+            process_id: key.process_id,
+            parent_window_title: key.window_title.clone(),
+            origin,
         })
+    }
+
+    fn matches(&self, key: &LoginPromptKey) -> bool {
+        self.process_id == key.process_id
+            && self.parent_window_title == key.window_title
+            && match self.origin {
+                SuppressedPromptOrigin::Sheet => key.prompt_origin == "sheet",
+                SuppressedPromptOrigin::Window(id) => {
+                    key.prompt_origin == "window" && key.window_handle == id as isize
+                }
+            }
     }
 }
 
 #[derive(Debug, Default)]
-struct DefinitiveSheetExitTracker {
-    consecutive_absence_by_episode: HashMap<SuppressedSheetEpisode, u8>,
+struct DefinitivePromptExitTracker {
+    consecutive_absence_by_episode: HashMap<SuppressedPromptEpisode, u8>,
 }
 
-impl DefinitiveSheetExitTracker {
+impl DefinitivePromptExitTracker {
     fn reset(&mut self) {
         self.consecutive_absence_by_episode.clear();
     }
 
-    fn begin_tick(&mut self, suppressed_episodes: &[SuppressedSheetEpisode]) {
+    fn begin_tick(&mut self, suppressed_episodes: &[SuppressedPromptEpisode]) {
         self.consecutive_absence_by_episode
             .retain(|episode, _| suppressed_episodes.contains(episode));
     }
 
     fn observe(
         &mut self,
-        episode: &SuppressedSheetEpisode,
+        episode: &SuppressedPromptEpisode,
         presence: TrustedProcessPresence,
         recent_prompt_attempts: &Arc<Mutex<HashMap<LoginPromptKey, Instant>>>,
     ) -> bool {
@@ -752,12 +814,16 @@ impl DefinitiveSheetExitTracker {
                     .entry(episode.clone())
                     .or_default();
                 *consecutive_absence = consecutive_absence.saturating_add(1);
-                if *consecutive_absence < MACOS_RETRY_REARM_SHEET_EXIT_OBSERVATIONS {
+                let required = match episode.origin {
+                    SuppressedPromptOrigin::Sheet => MACOS_RETRY_REARM_SHEET_EXIT_OBSERVATIONS,
+                    SuppressedPromptOrigin::Window(_) => MACOS_RETRY_REARM_WINDOW_EXIT_OBSERVATIONS,
+                };
+                if *consecutive_absence < required {
                     return false;
                 }
 
                 self.consecutive_absence_by_episode.remove(episode);
-                clear_recent_prompt_attempts_for_sheet_episode(recent_prompt_attempts, episode)
+                clear_recent_prompt_attempts_for_episode(recent_prompt_attempts, episode)
             }
         }
     }
@@ -815,19 +881,15 @@ fn clear_recent_prompt_attempts_for_process_id(
     prompts.len() != previous_len
 }
 
-fn clear_recent_prompt_attempts_for_sheet_episode(
+fn clear_recent_prompt_attempts_for_episode(
     recent_prompt_attempts: &Arc<Mutex<HashMap<LoginPromptKey, Instant>>>,
-    episode: &SuppressedSheetEpisode,
+    episode: &SuppressedPromptEpisode,
 ) -> bool {
     let Ok(mut prompts) = recent_prompt_attempts.lock() else {
         return false;
     };
     let previous_len = prompts.len();
-    prompts.retain(|attempted, _| {
-        attempted.process_id != episode.process_id
-            || attempted.window_title != episode.parent_window_title
-            || attempted.prompt_origin != "sheet"
-    });
+    prompts.retain(|attempted, _| !episode.matches(attempted));
     prompts.len() != previous_len
 }
 
@@ -844,7 +906,7 @@ fn suppressed_prompt_keys(
 #[cfg(target_os = "macos")]
 fn observe_suppressed_macos_episode_exits(
     process_exit_tracker: &mut DefinitiveProcessExitTracker,
-    sheet_exit_tracker: &mut DefinitiveSheetExitTracker,
+    prompt_exit_tracker: &mut DefinitivePromptExitTracker,
     recent_prompt_attempts: &Arc<Mutex<HashMap<LoginPromptKey, Instant>>>,
     guard: impl Fn() -> anyhow::Result<()>,
 ) -> anyhow::Result<(usize, usize)> {
@@ -860,21 +922,17 @@ fn observe_suppressed_macos_episode_exits(
         .collect::<Vec<_>>();
     process_ids.sort_unstable();
     process_ids.dedup();
-    let mut sheet_episodes = prompt_keys
+    let mut prompt_episodes = prompt_keys
         .iter()
-        .filter_map(SuppressedSheetEpisode::from_prompt_key)
+        .filter_map(SuppressedPromptEpisode::from_prompt_key)
         .collect::<Vec<_>>();
-    sheet_episodes.sort_by(|left, right| {
-        left.process_id
-            .cmp(&right.process_id)
-            .then_with(|| left.parent_window_title.cmp(&right.parent_window_title))
-    });
-    sheet_episodes.dedup();
+    prompt_episodes.sort_unstable();
+    prompt_episodes.dedup();
     process_exit_tracker.begin_tick(&process_ids);
-    sheet_exit_tracker.begin_tick(&sheet_episodes);
+    prompt_exit_tracker.begin_tick(&prompt_episodes);
 
     let mut released_processes = 0;
-    let mut released_sheet_episodes = 0;
+    let mut released_prompt_episodes = 0;
     for process_id in process_ids {
         guard()?;
         let (process_presence, trusted_process) =
@@ -902,16 +960,26 @@ fn observe_suppressed_macos_episode_exits(
             released_processes += 1;
         }
 
-        for episode in sheet_episodes
+        for episode in prompt_episodes
             .iter()
             .filter(|episode| episode.process_id == process_id)
         {
-            let sheet_presence = if let Some(trusted_process) = &trusted_process {
+            let prompt_presence = if let Some(trusted_process) = &trusted_process {
                 guard()?;
-                let result = crate::macos_ax::suppressed_sheet_episode_has_visible_direct_sheet(
-                    trusted_process,
-                    &episode.parent_window_title,
-                );
+                let result = match episode.origin {
+                    SuppressedPromptOrigin::Sheet => {
+                        crate::macos_ax::suppressed_sheet_episode_has_visible_direct_sheet(
+                            trusted_process,
+                            &episode.parent_window_title,
+                        )
+                    }
+                    SuppressedPromptOrigin::Window(id) => {
+                        crate::macos_ax::suppressed_credential_window_still_present(
+                            trusted_process,
+                            id,
+                        )
+                    }
+                };
                 guard()?;
                 match result {
                     Ok(true) => TrustedProcessPresence::Present,
@@ -921,7 +989,7 @@ fn observe_suppressed_macos_episode_exits(
                             process_id,
                             parent_window_title = %episode.parent_window_title,
                             reason = %error,
-                            "macOS suppressed-sheet observation was indeterminate"
+                            "macOS suppressed credential prompt observation was indeterminate"
                         );
                         TrustedProcessPresence::Indeterminate
                     }
@@ -929,13 +997,13 @@ fn observe_suppressed_macos_episode_exits(
             } else {
                 TrustedProcessPresence::Indeterminate
             };
-            if sheet_exit_tracker.observe(episode, sheet_presence, recent_prompt_attempts) {
-                released_sheet_episodes += 1;
+            if prompt_exit_tracker.observe(episode, prompt_presence, recent_prompt_attempts) {
+                released_prompt_episodes += 1;
             }
         }
     }
 
-    Ok((released_processes, released_sheet_episodes))
+    Ok((released_processes, released_prompt_episodes))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1014,7 +1082,8 @@ fn clear_recent_prompt_attempts_for_macos_foreground_window(
     let identities = prompts
         .keys()
         .filter(|attempted| {
-            attempted.process_id == evidence.process_id
+            !attempted.has_tracked_standalone_window()
+                && attempted.process_id == evidence.process_id
                 && attempted.window_title == evidence.window_title
         })
         .map(|attempted| (attempted.account_id.clone(), attempted.prompt_email.clone()))
@@ -1025,9 +1094,10 @@ fn clear_recent_prompt_attempts_for_macos_foreground_window(
 
     let previous_len = prompts.len();
     prompts.retain(|attempted, _| {
-        !identities.iter().any(|(account_id, prompt_email)| {
-            attempted.account_id == *account_id && attempted.prompt_email == *prompt_email
-        })
+        attempted.has_tracked_standalone_window()
+            || !identities.iter().any(|(account_id, prompt_email)| {
+                attempted.account_id == *account_id && attempted.prompt_email == *prompt_email
+            })
     });
     prompts.len() != previous_len
 }
@@ -1511,7 +1581,8 @@ fn spawn_current_prompt_attempt(job: CurrentPromptAttempt) -> bool {
     // Reserve the stable prompt identity before the worker thread starts. A
     // crash, cancellation, rejected credential, or storage failure must not
     // turn into an unbounded automatic retry loop against the same prompt.
-    if !reserve_prompt_retry_suppression(job.prompt_retry_suppression.as_ref()) {
+    let reserved_at = Instant::now();
+    if !reserve_prompt_retry_suppression(job.prompt_retry_suppression.as_ref(), reserved_at) {
         warn!("Fill current prompt skipped; retry-suppression state is unavailable");
         let _ = job.event_tx.try_send(log_event(
             LogLevel::Warn,
@@ -1545,7 +1616,7 @@ fn spawn_current_prompt_attempt(job: CurrentPromptAttempt) -> bool {
                 debug_fill::fill_current_prompt_once_guarded_with_context(
                     &settings,
                     &accounts,
-                    FillMethod::Keyboard,
+                    FillMethod::from_settings(&settings),
                     prompt_context,
                     || {
                         pause_latch.ensure_attempt_current(
@@ -1604,6 +1675,14 @@ fn spawn_current_prompt_attempt(job: CurrentPromptAttempt) -> bool {
                     run_attempt(prompt_context)
                 }
             };
+            #[cfg(target_os = "macos")]
+            if !release_unused_prompt_reservation(
+                prompt_retry_suppression.as_ref(),
+                reserved_at,
+                &report,
+            ) {
+                warn!("Could not release unused credential-prompt reservation");
+            }
             if !release_prompt_retry_suppression_after_authenticated_success(
                 prompt_retry_suppression.as_ref(),
                 &report,
@@ -1819,7 +1898,7 @@ pub(crate) fn spawn(
         #[cfg(target_os = "macos")]
         let mut process_exit_tracker = DefinitiveProcessExitTracker::default();
         #[cfg(target_os = "macos")]
-        let mut sheet_exit_tracker = DefinitiveSheetExitTracker::default();
+        let mut prompt_exit_tracker = DefinitivePromptExitTracker::default();
         let mut pre_password_report_persistence = PrePasswordReportPersistence::default();
         let mut pre_password_generation = generation.load(Ordering::SeqCst);
 
@@ -1850,7 +1929,7 @@ pub(crate) fn spawn(
                     locked_vm.reset_focus();
                     window_hints.set_target(None);
                     process_exit_tracker.reset();
-                    sheet_exit_tracker.reset();
+                    prompt_exit_tracker.reset();
                 }
                 pre_password_report_persistence.reset_observed_state();
                 if !wait_or_handle_command(
@@ -1884,7 +1963,7 @@ pub(crate) fn spawn(
                     locked_vm.reset_focus();
                     window_hints.set_target(None);
                     process_exit_tracker.reset();
-                    sheet_exit_tracker.reset();
+                    prompt_exit_tracker.reset();
                 }
                 pre_password_report_persistence.reset_observed_state();
                 pre_password_generation = current_generation;
@@ -1980,7 +2059,7 @@ pub(crate) fn spawn(
             if early_deadline.is_none() {
                 match observe_suppressed_macos_episode_exits(
                     &mut process_exit_tracker,
-                    &mut sheet_exit_tracker,
+                    &mut prompt_exit_tracker,
                     &recent_prompt_attempts,
                     || {
                         pause_latch.ensure_attempt_current(
@@ -1989,19 +2068,19 @@ pub(crate) fn spawn(
                         )
                     },
                 ) {
-                    Ok((released_processes, released_sheet_episodes))
-                        if released_processes > 0 || released_sheet_episodes > 0 =>
+                    Ok((released_processes, released_prompt_episodes))
+                        if released_processes > 0 || released_prompt_episodes > 0 =>
                     {
                         debug!(
                             released_processes,
-                            released_sheet_episodes,
+                            released_prompt_episodes,
                             "macOS prompt retry suppression re-armed after confirmed episode exit"
                         );
                     }
                     Ok(_) => {}
                     Err(reason) => {
                         process_exit_tracker.reset();
-                        sheet_exit_tracker.reset();
+                        prompt_exit_tracker.reset();
                         debug!(
                             reason = %reason,
                             "macOS suppressed-process probe was cancelled"
@@ -2039,7 +2118,7 @@ pub(crate) fn spawn(
                 );
                 window_hints.set_target(target_pid);
                 // An early hint never provides evidence to rearm a retry. Only
-                // the observer's freshly verified foreground prompt proceeds.
+                // the observer's freshly verified credential prompt proceeds.
                 if let Some(deadline) = early_deadline.filter(|_| !same_visible_prompt) {
                     if !wait_or_handle_command(
                         sleep(deadline.saturating_duration_since(Instant::now())),
@@ -2172,7 +2251,6 @@ pub(crate) fn spawn(
                                 let prompt_context = debug_fill::VerifiedPromptContext {
                                     account_id: account.id.clone(),
                                     process_id,
-                                    #[cfg(target_os = "windows")]
                                     window_handle,
                                     window_title: window_title.clone(),
                                     prompt_email,
@@ -2270,13 +2348,16 @@ pub(crate) fn spawn(
                 ) {
                     let now = Instant::now();
                     last_macos_prompt_probe = Some(now);
-                    let prompt_probe_result =
-                        debug_fill::detect_current_prompt_context(&accounts, || {
+                    let prompt_probe_result = debug_fill::detect_current_prompt_context(
+                        &accounts,
+                        settings.require_password_prompt_focus,
+                        || {
                             pause_latch.ensure_attempt_current(
                                 current_generation,
                                 "accounts/settings changed",
                             )
-                        });
+                        },
+                    );
                     if let Err(reason) = pause_latch.ensure_attempt_current(
                         current_generation,
                         "accounts/settings changed during macOS fallback prompt inspection",
@@ -2443,9 +2524,9 @@ mod tests {
         release_prompt_retry_suppression_after_authenticated_success,
         reserve_prompt_retry_suppression, should_run_macos_fallback_prompt_probe,
         wait_or_handle_command, DefinitiveNoPromptTracker, DefinitiveProcessExitTracker,
-        DefinitiveSheetExitTracker, LoginPromptKey, MacosForegroundNoPromptEvidence,
+        DefinitivePromptExitTracker, LoginPromptKey, MacosForegroundNoPromptEvidence,
         MacosNoPromptSnapshot, MonitorStatus, PollCadence, PrePasswordReportPersistence,
-        PromptAccountDecision, PromptRetrySuppression, SuppressedSheetEpisode,
+        PromptAccountDecision, PromptRetrySuppression, SuppressedPromptEpisode,
         TrustedProcessPresence, WorkerActivityTracker, WorkerCommand, WorkerEvent,
         WorkerInvalidator, WorkerPauseLatch, WorkerQuiescenceAck,
         MACOS_FALLBACK_PROMPT_PROBE_INTERVAL, MACOS_RETRY_REARM_NO_PROMPT_OBSERVATIONS,
@@ -3152,8 +3233,8 @@ mod tests {
             original_key.clone(),
             Instant::now(),
         )])));
-        let original_episode = SuppressedSheetEpisode::from_prompt_key(&original_key).unwrap();
-        let mut tracker = DefinitiveSheetExitTracker::default();
+        let original_episode = SuppressedPromptEpisode::from_prompt_key(&original_key).unwrap();
+        let mut tracker = DefinitivePromptExitTracker::default();
 
         for _ in 1..MACOS_RETRY_REARM_SHEET_EXIT_OBSERVATIONS {
             tracker.begin_tick(std::slice::from_ref(&original_episode));
@@ -3181,8 +3262,8 @@ mod tests {
             original_key.clone(),
             Instant::now(),
         )])));
-        let episode = SuppressedSheetEpisode::from_prompt_key(&original_key).unwrap();
-        let mut tracker = DefinitiveSheetExitTracker::default();
+        let episode = SuppressedPromptEpisode::from_prompt_key(&original_key).unwrap();
+        let mut tracker = DefinitivePromptExitTracker::default();
 
         for presence in [
             TrustedProcessPresence::Absent,
@@ -3197,6 +3278,43 @@ mod tests {
         }
 
         assert!(attempts.lock().unwrap().contains_key(&original_key));
+    }
+
+    #[test]
+    fn standalone_prompt_rearms_only_after_two_confirmed_window_exits() {
+        let original = make_prompt_key("account-1", 42, "Sign in", "user@example.com");
+        let mut replacement = original.clone();
+        replacement.window_handle += 1;
+        let unrelated = make_prompt_key("account-2", 42, "Other", "other@example.com");
+        let attempts = Arc::new(Mutex::new(HashMap::from([
+            (original.clone(), Instant::now()),
+            (unrelated.clone(), Instant::now()),
+        ])));
+        let episode = SuppressedPromptEpisode::from_prompt_key(&original).unwrap();
+        let mut tracker = DefinitivePromptExitTracker::default();
+        let evidence = MacosForegroundNoPromptEvidence::new(42, "Sign in");
+        assert!(
+            !super::clear_recent_prompt_attempts_for_macos_foreground_window(&attempts, &evidence)
+        );
+        for presence in [
+            TrustedProcessPresence::Absent,
+            TrustedProcessPresence::Indeterminate,
+            TrustedProcessPresence::Absent,
+            TrustedProcessPresence::Present,
+            TrustedProcessPresence::Absent,
+        ] {
+            tracker.begin_tick(std::slice::from_ref(&episode));
+            assert!(!tracker.observe(&episode, presence, &attempts));
+            assert!(prompt_retry_is_suppressed(
+                &attempts.lock().unwrap(),
+                &replacement
+            ));
+        }
+        tracker.begin_tick(std::slice::from_ref(&episode));
+        assert!(tracker.observe(&episode, TrustedProcessPresence::Absent, &attempts));
+        let attempts = attempts.lock().unwrap();
+        assert!(!prompt_retry_is_suppressed(&attempts, &replacement));
+        assert!(attempts.contains_key(&unrelated));
     }
 
     #[test]
@@ -3301,10 +3419,10 @@ mod tests {
     #[test]
     fn macos_suppression_rearms_after_three_same_foreground_no_prompt_observations() {
         assert_eq!(MACOS_RETRY_REARM_NO_PROMPT_OBSERVATIONS, 3);
-        let prompt_key = make_prompt_key("account-1", 42, "Sign in", "user@example.com");
+        let prompt_key = make_sheet_prompt_key("account-1", 42, "Sign in", "user@example.com");
         let same_identity_transient_window =
-            make_prompt_key("account-1", 84, "Other", "user@example.com");
-        let unrelated_key = make_prompt_key("account-2", 99, "Other", "other@example.com");
+            make_sheet_prompt_key("account-1", 84, "Other", "user@example.com");
+        let unrelated_key = make_sheet_prompt_key("account-2", 99, "Other", "other@example.com");
         let attempts = Arc::new(Mutex::new(HashMap::from([
             (prompt_key.clone(), Instant::now()),
             (same_identity_transient_window, Instant::now()),
@@ -3329,7 +3447,7 @@ mod tests {
 
     #[test]
     fn macos_suppression_evidence_resets_on_indeterminate_prompt_or_window_change() {
-        let prompt_key = make_prompt_key("account-1", 42, "Sign in", "user@example.com");
+        let prompt_key = make_sheet_prompt_key("account-1", 42, "Sign in", "user@example.com");
         let attempts = Arc::new(Mutex::new(HashMap::from([(
             prompt_key.clone(),
             Instant::now(),
@@ -3385,7 +3503,10 @@ mod tests {
             prompt_key: prompt_key.clone(),
         };
 
-        assert!(reserve_prompt_retry_suppression(Some(&suppression)));
+        assert!(reserve_prompt_retry_suppression(
+            Some(&suppression),
+            Instant::now()
+        ));
         assert!(attempts.lock().unwrap().contains_key(&prompt_key));
     }
 
@@ -3497,6 +3618,66 @@ mod tests {
         ));
     }
 
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn prewrite_focus_loss_releases_only_this_reservation() {
+        let key = make_prompt_key("account-1", 42, "First desktop", "user@example.com");
+        let other = make_prompt_key("account-1", 42, "Second desktop", "user@example.com");
+        let attempts = Arc::new(Mutex::new(HashMap::new()));
+        let suppression = PromptRetrySuppression {
+            recent_prompt_attempts: attempts.clone(),
+            prompt_key: key.clone(),
+        };
+        let reserved_at = Instant::now();
+        let later = reserved_at + Duration::from_secs(1);
+        attempts.lock().unwrap().insert(other.clone(), reserved_at);
+        assert!(reserve_prompt_retry_suppression(
+            Some(&suppression),
+            reserved_at
+        ));
+        let changed = crate::debug_fill::MACOS_PROMPT_ELIGIBILITY_CHANGED;
+        for (reason, written, submitted) in [
+            (
+                "password_load_failed_for_selected_account",
+                "not_attempted",
+                "false",
+            ),
+            ("pre_password_revalidation_failed", "not_attempted", "false"),
+            (
+                "credential_prompt_still_visible_after_submit",
+                "completed",
+                "true",
+            ),
+            (changed, "ambiguous", "false"),
+            (changed, "completed", "false"),
+            (changed, "not_attempted", "true"),
+        ] {
+            let report = macos_transient_fill_report(reason, written, submitted, "unknown");
+            assert!(super::release_unused_prompt_reservation(
+                Some(&suppression),
+                reserved_at,
+                &report
+            ));
+            assert!(attempts.lock().unwrap().contains_key(&key));
+        }
+        let report = macos_transient_fill_report(changed, "not_attempted", "false", "unknown");
+        assert!(!super::should_retry_macos_transient_fill(&report, 0, true));
+        assert!(super::release_unused_prompt_reservation(
+            Some(&suppression),
+            reserved_at,
+            &report
+        ));
+        assert!(!attempts.lock().unwrap().contains_key(&key));
+        assert!(attempts.lock().unwrap().contains_key(&other));
+        assert!(reserve_prompt_retry_suppression(Some(&suppression), later));
+        assert!(super::release_unused_prompt_reservation(
+            Some(&suppression),
+            reserved_at,
+            &report
+        ));
+        assert_eq!(attempts.lock().unwrap().get(&key), Some(&later));
+    }
+
     #[test]
     fn eligible_local_retry_keeps_episode_suppression_sticky() {
         let prompt_key = make_prompt_key("account-1", 42, "Sign in", "user@example.com");
@@ -3508,7 +3689,10 @@ mod tests {
         let report =
             macos_transient_fill_report("fill_failed", "not_attempted", "false", "unknown");
 
-        assert!(reserve_prompt_retry_suppression(Some(&suppression)));
+        assert!(reserve_prompt_retry_suppression(
+            Some(&suppression),
+            Instant::now()
+        ));
         assert!(super::should_retry_macos_transient_fill(&report, 0, true));
         assert!(
             release_prompt_retry_suppression_after_authenticated_success(
@@ -4471,7 +4655,6 @@ mod tests {
         debug_fill::VerifiedPromptContext {
             account_id: account_id.to_string(),
             process_id,
-            #[cfg(target_os = "windows")]
             window_handle: process_id as isize,
             window_title: window_title.to_string(),
             prompt_email: prompt_email.to_string(),

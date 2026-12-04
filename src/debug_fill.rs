@@ -34,7 +34,6 @@ fn password_storage_recovery_is_clear() -> bool {
 pub(crate) struct VerifiedPromptContext {
     pub(crate) account_id: String,
     pub(crate) process_id: i32,
-    #[cfg(target_os = "windows")]
     pub(crate) window_handle: isize,
     pub(crate) window_title: String,
     pub(crate) prompt_email: String,
@@ -45,6 +44,27 @@ pub(crate) struct VerifiedPromptContext {
 }
 
 impl VerifiedPromptContext {
+    #[cfg(target_os = "macos")]
+    fn matches_macos_target(
+        &self,
+        prompt: &crate::macos_ax::MacosPrompt,
+        account_id: &str,
+    ) -> bool {
+        self.account_id == account_id
+            && self.process_id == prompt.target.process_id
+            && (self.window_handle == 0 || prompt.standalone_window_handle() == self.window_handle)
+            && self
+                .window_title
+                .eq_ignore_ascii_case(&prompt.target.window_title)
+            && self
+                .prompt_origin
+                .eq_ignore_ascii_case(prompt.origin.as_str())
+            && prompt
+                .email
+                .as_deref()
+                .is_some_and(|email| self.prompt_email.trim().eq_ignore_ascii_case(email.trim()))
+    }
+
     #[cfg(target_os = "macos")]
     fn age(&self) -> Duration {
         Instant::now().saturating_duration_since(self.detected_at)
@@ -71,12 +91,20 @@ const VERIFIED_PROMPT_CONTEXT_MAX_AGE: Duration = Duration::from_secs(2);
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum FillMethod {
     Keyboard,
-    #[cfg(target_os = "windows")]
+    #[cfg(any(target_os = "windows", target_os = "macos"))]
     #[allow(dead_code)]
     DirectAxSetValue,
 }
 
 impl FillMethod {
+    pub(crate) fn from_settings(_settings: &AppSettings) -> Self {
+        #[cfg(target_os = "macos")]
+        if !_settings.require_password_prompt_focus {
+            return Self::DirectAxSetValue;
+        }
+        Self::Keyboard
+    }
+
     #[cfg(all(feature = "debug-fill", debug_assertions, not(waal_release_profile)))]
     pub(crate) fn parse(args: &[String]) -> anyhow::Result<Self> {
         let method = args
@@ -87,11 +115,11 @@ impl FillMethod {
         match method {
             "keyboard" => Ok(Self::Keyboard),
             "direct" | "direct_ax_set_value" => {
-                #[cfg(target_os = "windows")]
+                #[cfg(any(target_os = "windows", target_os = "macos"))]
                 {
                     Ok(Self::DirectAxSetValue)
                 }
-                #[cfg(not(target_os = "windows"))]
+                #[cfg(not(any(target_os = "windows", target_os = "macos")))]
                 {
                     anyhow::bail!(
                         "unsupported fill method '{method}'; direct password fill is not available on this platform"
@@ -659,7 +687,11 @@ pub(crate) fn run_from_args(args: &[String]) -> anyhow::Result<()> {
     not(waal_release_profile)
 ))]
 fn run_platform(args: &[String]) -> anyhow::Result<()> {
-    let method = FillMethod::parse(args)?;
+    let explicit_method = args
+        .iter()
+        .any(|arg| arg.starts_with("--fill-method="))
+        .then(|| FillMethod::parse(args))
+        .transpose()?;
     let report = with_exclusive_settings_recovery_lease(
         crate::single_instance::SettingsRecoveryLease::try_acquire,
         |_recovery_lease| -> anyhow::Result<_> {
@@ -667,7 +699,7 @@ fn run_platform(args: &[String]) -> anyhow::Result<()> {
             Ok(fill_current_prompt_once(
                 &config.settings,
                 &config.accounts,
-                method,
+                explicit_method.unwrap_or_else(|| FillMethod::from_settings(&config.settings)),
             ))
         },
     )??;
@@ -803,10 +835,23 @@ pub(crate) fn fill_current_prompt_once_guarded_with_context(
 #[cfg(target_os = "macos")]
 pub(crate) fn detect_current_prompt_context(
     accounts: &[Account],
+    require_focus: bool,
     guard: impl Fn() -> anyhow::Result<()>,
 ) -> Result<Option<VerifiedPromptContext>, String> {
     let app_name = crate::config::TARGET_APP_NAME;
-    detect_current_prompt_context_macos(app_name, accounts, &guard)
+    detect_current_prompt_context_macos(app_name, accounts, require_focus, &guard)
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) const MACOS_PROMPT_ELIGIBILITY_CHANGED: &str = "prompt_eligibility_changed_before_write";
+
+#[cfg(target_os = "macos")]
+fn macos_detection_failure(error: anyhow::Error, reason: &str) -> String {
+    if error.is::<crate::macos_ax::PromptEligibilityChanged>() {
+        MACOS_PROMPT_ELIGIBILITY_CHANGED.to_owned()
+    } else {
+        format!("{reason}_{error}")
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -833,11 +878,21 @@ fn fill_current_prompt_once_macos(
 
     let app_name = crate::config::TARGET_APP_NAME;
 
-    let (prompt, prompt_email, selected_account) =
-        match select_prompt_and_account(&mut log, app_name, accounts, verified_prompt, guard) {
-            Ok(selection) => selection,
-            Err(reason) => return log.fail(reason),
-        };
+    let require_focus = settings.require_password_prompt_focus || method == FillMethod::Keyboard;
+    if require_focus && method == FillMethod::DirectAxSetValue {
+        return log.fail("direct_fill_disabled_by_focus_setting");
+    }
+    let (prompt, prompt_email, selected_account) = match select_prompt_and_account(
+        &mut log,
+        app_name,
+        accounts,
+        verified_prompt,
+        require_focus,
+        guard,
+    ) {
+        Ok(selection) => selection,
+        Err(reason) => return log.fail(reason),
+    };
     log.set("prompt_origin", prompt.prompt_origin.clone());
 
     if let Err(e) = guard() {
@@ -852,6 +907,7 @@ fn fill_current_prompt_once_macos(
         &prompt.window_title,
         &prompt.prompt_origin,
         &prompt_email,
+        require_focus,
     ) {
         Ok(verified_prompt) => {
             log.set("pre_password_revalidation_result", "ok");
@@ -864,7 +920,7 @@ fn fill_current_prompt_once_macos(
             );
             verified_prompt
         }
-        Err(_) => {
+        Err(error) => {
             log.set("pre_password_revalidation_result", "failed");
             log.set(
                 "pre_password_revalidation_ms",
@@ -873,7 +929,11 @@ fn fill_current_prompt_once_macos(
                     .as_millis()
                     .to_string(),
             );
-            return log.fail("pre_password_revalidation_failed");
+            return log.fail(if error.is::<crate::macos_ax::PromptEligibilityChanged>() {
+                MACOS_PROMPT_ELIGIBILITY_CHANGED
+            } else {
+                "pre_password_revalidation_failed"
+            });
         }
     };
     if let Err(e) = guard() {
@@ -1032,7 +1092,9 @@ fn fill_current_prompt_once_macos(
             } else {
                 true
             };
-            return if cleanup_confirmed {
+            return if e.eligibility_changed_before_write() {
+                log.fail(MACOS_PROMPT_ELIGIBILITY_CHANGED)
+            } else if cleanup_confirmed {
                 log.fail(format!("fill_failed_{e}"))
             } else {
                 log.fail("password_cleanup_failed_after_ambiguous_fill")
@@ -1138,6 +1200,7 @@ fn fill_current_prompt_once_macos(
 fn detect_current_prompt_context_macos(
     app_name: &str,
     accounts: &[Account],
+    require_focus: bool,
     guard: &dyn Fn() -> anyhow::Result<()>,
 ) -> Result<Option<VerifiedPromptContext>, String> {
     guard().map_err(|e| format!("attempt_cancelled_{e}"))?;
@@ -1145,8 +1208,9 @@ fn detect_current_prompt_context_macos(
     // inspecting Accessibility elements, and the returned prompt stays bound
     // to that trusted process. A separate enumeration here would repeat the
     // native process walk and code-signature validation for the same probe.
-    let native_prompt = crate::macos_ax::detect_visible_prompt(app_name, None, None, None)
-        .map_err(|e| format!("prompt_detection_failed_{e}"))?;
+    let native_prompt =
+        crate::macos_ax::detect_visible_prompt(app_name, None, None, None, require_focus)
+            .map_err(|e| format!("prompt_detection_failed_{e}"))?;
     guard().map_err(|e| format!("attempt_cancelled_{e}"))?;
     let Some(native_prompt) = native_prompt else {
         return Ok(None);
@@ -1172,6 +1236,7 @@ fn detect_current_prompt_context_macos(
     Ok(Some(VerifiedPromptContext {
         account_id: selected_account.id.clone(),
         process_id: native_prompt.target.process_id,
+        window_handle: native_prompt.standalone_window_handle(),
         window_title: native_prompt.target.window_title.clone(),
         prompt_email,
         prompt_origin: native_prompt.origin.as_str().to_string(),
@@ -1185,6 +1250,7 @@ fn select_prompt_and_account<'a>(
     app_name: &str,
     accounts: &'a [Account],
     verified_prompt: Option<&VerifiedPromptContext>,
+    require_focus: bool,
     guard: &dyn Fn() -> anyhow::Result<()>,
 ) -> Result<(PromptInfo, String, &'a Account), String> {
     if let Some(context) = verified_prompt {
@@ -1193,10 +1259,19 @@ fn select_prompt_and_account<'a>(
         log.set("prompt_context_age_ms", context_age.as_millis().to_string());
         if context.is_fresh() {
             log.set("prompt_context_source", "monitor_snapshot");
-            match select_fresh_prompt_context(log, app_name, accounts, context, guard) {
+            match select_fresh_prompt_context(
+                log,
+                app_name,
+                accounts,
+                context,
+                require_focus,
+                guard,
+            ) {
                 Ok(selection) => return Ok(selection),
                 Err(reason) => {
-                    if reason.starts_with("attempt_cancelled_") {
+                    if reason.starts_with("attempt_cancelled_")
+                        || reason == MACOS_PROMPT_ELIGIBILITY_CHANGED
+                    {
                         return Err(reason);
                     }
                     let revalidation_result = log_value(log, "prompt_context_revalidation_result")
@@ -1221,8 +1296,14 @@ fn select_prompt_and_account<'a>(
         return Err("trusted_windows_app_not_running".to_string());
     };
 
-    let native_prompt = crate::macos_ax::detect_visible_prompt(app_name, None, None, None)
-        .map_err(|e| format!("prompt_detection_failed_{e}"))?;
+    let native_prompt = crate::macos_ax::detect_visible_prompt(
+        app_name,
+        verified_prompt.map(|c| c.process_id),
+        verified_prompt.map(|c| c.window_title.as_str()),
+        None,
+        require_focus,
+    )
+    .map_err(|e| macos_detection_failure(e, "prompt_detection_failed"))?;
     let Some(native_prompt) = native_prompt else {
         return Err("visible_credential_prompt_not_detected".to_string());
     };
@@ -1271,6 +1352,11 @@ fn select_prompt_and_account<'a>(
             Err("visible_prompt_email_matches_multiple_enabled_accounts".to_string())
         };
     };
+    if let Some(context) = verified_prompt {
+        if !context.matches_macos_target(&native_prompt, &selected_account.id) {
+            return Err("monitor_prompt_context_target_changed".to_string());
+        }
+    }
     log.set("selected_account_id", selected_account.id.clone());
 
     let process_id = native_prompt.target.process_id;
@@ -1296,6 +1382,7 @@ fn select_fresh_prompt_context<'a>(
     app_name: &str,
     accounts: &'a [Account],
     context: &VerifiedPromptContext,
+    require_focus: bool,
     guard: &dyn Fn() -> anyhow::Result<()>,
 ) -> Result<(PromptInfo, String, &'a Account), String> {
     let verified_prompt = match crate::macos_ax::revalidate_visible_prompt(
@@ -1304,11 +1391,15 @@ fn select_fresh_prompt_context<'a>(
         &context.window_title,
         &context.prompt_origin,
         &context.prompt_email,
+        require_focus,
     ) {
         Ok(prompt) => prompt,
         Err(e) => {
             log.set("prompt_context_revalidation_result", "inspection_failed");
-            return Err(format!("prompt_context_live_revalidation_failed_{e}"));
+            return Err(macos_detection_failure(
+                e,
+                "prompt_context_live_revalidation_failed",
+            ));
         }
     };
     let native_prompt = &verified_prompt.prompt;
@@ -1320,6 +1411,12 @@ fn select_fresh_prompt_context<'a>(
     if native_prompt.target.process_id != context.process_id {
         log.set("prompt_context_revalidation_result", "pid_changed");
         return Err("monitor_prompt_context_pid_changed".to_string());
+    }
+    if context.window_handle != 0
+        && context.window_handle != native_prompt.standalone_window_handle()
+    {
+        log.set("prompt_context_revalidation_result", "window_changed");
+        return Err("monitor_prompt_context_window_changed".to_string());
     }
 
     let prompt_email = native_prompt
@@ -1850,7 +1947,7 @@ fn inspect_windows_prompt_for_fill(
 }
 
 #[cfg(all(target_os = "macos", feature = "diagnostics-ui"))]
-fn runtime_status_report_macos(_settings: &AppSettings, accounts: &[Account]) -> FillAttemptReport {
+fn runtime_status_report_macos(settings: &AppSettings, accounts: &[Account]) -> FillAttemptReport {
     let mut log = DebugLog::new(format!("status-{}", make_attempt_id()));
 
     apply_current_process_fields(&mut log);
@@ -1872,10 +1969,12 @@ fn runtime_status_report_macos(_settings: &AppSettings, accounts: &[Account]) ->
     };
     apply_windows_app_fields(&mut log, target);
 
-    let prompt = match crate::macos_ax::detect_visible_prompt(app_name, None, None, None) {
-        Ok(prompt) => prompt,
-        Err(e) => return log.fail(format!("prompt_detection_failed_{e}")),
-    };
+    let require_focus = settings.require_password_prompt_focus;
+    let prompt =
+        match crate::macos_ax::detect_visible_prompt(app_name, None, None, None, require_focus) {
+            Ok(prompt) => prompt,
+            Err(e) => return log.fail(format!("prompt_detection_failed_{e}")),
+        };
     let Some(prompt) = prompt else {
         return log.fail("visible_credential_prompt_not_detected");
     };
@@ -1895,7 +1994,7 @@ fn runtime_status_report_macos(_settings: &AppSettings, accounts: &[Account]) ->
         .unwrap_or(target);
     apply_windows_app_fields(&mut log, target);
     log.set("windows_app_frontmost", prompt.target.frontmost.to_string());
-    if !prompt.target.frontmost {
+    if require_focus && !prompt.target.frontmost {
         return log.fail("windows_app_not_frontmost");
     }
     if prompt.target.process_id != target.pid {
@@ -2172,6 +2271,7 @@ mod macos_context_tests {
         VerifiedPromptContext {
             account_id: "account-1".to_string(),
             process_id: 42,
+            window_handle: 0,
             window_title: "Sign in".to_string(),
             prompt_email: "user@example.com".to_string(),
             prompt_origin: "window".to_string(),
@@ -2217,6 +2317,7 @@ mod macos_context_tests {
                 "__must_not_be_used_for_context_fallback__",
                 &[],
                 Some(&context),
+                false,
                 &|| panic!("guard should not run without a revalidated prompt"),
             );
 
@@ -2324,6 +2425,7 @@ fn post_check_state(
 fn macos_fill_method(method: FillMethod) -> crate::macos_ax::MacosFillMethod {
     match method {
         FillMethod::Keyboard => crate::macos_ax::MacosFillMethod::Keyboard,
+        FillMethod::DirectAxSetValue => crate::macos_ax::MacosFillMethod::Direct,
     }
 }
 
@@ -2764,7 +2866,7 @@ mod tests {
         feature = "debug-fill",
         debug_assertions,
         not(waal_release_profile),
-        not(target_os = "windows")
+        not(any(target_os = "windows", target_os = "macos"))
     ))]
     use super::FillMethod;
     use std::cell::Cell;
@@ -3551,11 +3653,19 @@ mod tests {
 
     #[cfg(target_os = "macos")]
     #[test]
-    fn macos_fill_method_uses_pid_targeted_keyboard() {
-        assert!(matches!(
-            super::macos_fill_method(super::FillMethod::Keyboard),
-            crate::macos_ax::MacosFillMethod::Keyboard
-        ));
+    fn macos_fill_method_follows_the_focus_setting() {
+        use super::{macos_fill_method, FillMethod};
+        use crate::macos_ax::MacosFillMethod;
+        let mut settings = crate::models::AppSettings::default();
+        assert_eq!(
+            macos_fill_method(FillMethod::from_settings(&settings)),
+            MacosFillMethod::Direct
+        );
+        settings.require_password_prompt_focus = true;
+        assert_eq!(
+            macos_fill_method(FillMethod::from_settings(&settings)),
+            MacosFillMethod::Keyboard
+        );
     }
 
     #[cfg(target_os = "macos")]
@@ -3609,10 +3719,10 @@ mod tests {
         feature = "debug-fill",
         debug_assertions,
         not(waal_release_profile),
-        not(target_os = "windows")
+        not(any(target_os = "macos", target_os = "windows"))
     ))]
     #[test]
-    fn direct_fill_method_is_not_available_off_windows() {
+    fn direct_fill_method_is_not_available_off_supported_platforms() {
         let args = vec!["--fill-method=direct".to_string()];
 
         assert!(FillMethod::parse(&args).is_err());

@@ -111,6 +111,7 @@ pub(crate) fn handle(command: &Value) -> Result<Value> {
                     "close_connection_center_after_connect" => {
                         draft.close_connection_center_after_connect = value
                     }
+                    "require_password_prompt_focus" => draft.require_password_prompt_focus = value,
                     "use_keyring" => draft.use_keyring = value,
                     _ => bail!("Unknown AutoLogin setting."),
                 }

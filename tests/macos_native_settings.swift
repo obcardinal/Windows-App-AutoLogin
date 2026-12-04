@@ -732,8 +732,15 @@ struct SettingsTest {
             let priorSettings = test.requests("settings.set").count
             NativeCore.request(["op": "accounts.delete", "id": "first"]) { _ in }
             wait("First account write started") { test.requests("accounts.delete").count == priorAccounts + 1 }
-            let toggle = elements(view, NativeSwitch.self)[0]
+            let securitySwitches = elements(view, NativeSwitch.self)
+            let toggle = securitySwitches.first { $0.identifier?.rawValue == "use_keyring" }!
+            let focus = securitySwitches.first { $0.identifier?.rawValue == "require_password_prompt_focus" }!
             precondition(toggle.state == .on)
+            precondition(focus.state == .off)
+            if changed {
+                focus.state = .on
+                precondition(focus.sendAction(focus.action, to: focus.target))
+            }
             for state: NSControl.StateValue in changed ? [.off, .on, .off] : [.off, .on] {
                 toggle.state = state
                 precondition(toggle.sendAction(toggle.action, to: toggle.target))
@@ -757,12 +764,14 @@ struct SettingsTest {
                 wait("Accepted Security preference survives Close and account writes") {
                     test.requests("settings.set").count == priorSettings + 1
                 }
-                precondition(!closed && test.requests("settings.set").last?["values"] as? [String: Bool] == ["use_keyring": false])
+                precondition(!closed && test.requests("settings.set").last?["values"] as? [String: Bool]
+                             == ["use_keyring": false, "require_password_prompt_focus": true])
                 test.save.signal()
             }
             wait("Close drains every accepted change") { closed }
             precondition(test.requests("settings.set").count == priorSettings + (changed ? 1 : 0))
             precondition((test.config()?["settings"] as? [String: Bool])?["use_keyring"] == !changed)
+            precondition(focus.state == (changed ? .on : .off))
             NativeCore.cancelDrain()
             withExtendedLifetime(controller) {}
         }

@@ -185,7 +185,7 @@ struct Window {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum WindowStatus {
+pub(super) enum WindowStatus {
     Current,
     Incomplete,
     Gone,
@@ -208,7 +208,7 @@ fn window_status(
     }
 }
 
-fn native_window_status(pid: i32, id: u32) -> WindowStatus {
+pub(super) fn native_window_status(pid: i32, id: u32) -> WindowStatus {
     match unsafe { waal_vm_window_presence(pid, id) } {
         1 => WindowStatus::Current,
         0 => WindowStatus::Gone,

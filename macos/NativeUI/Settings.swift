@@ -70,7 +70,7 @@ final class SettingsController: NSViewController {
     }
 
     private enum Preference: Int, CaseIterable {
-        case openAtLogin, hideWindow, hideMenuIcon, diagnostics, closeDeviceList, useKeychain
+        case openAtLogin, hideWindow, hideMenuIcon, diagnostics, closeDeviceList, useKeychain, requirePromptFocus
 
         var key: String {
             switch self {
@@ -80,6 +80,7 @@ final class SettingsController: NSViewController {
             case .diagnostics: return "show_menu_diagnostics"
             case .closeDeviceList: return "close_connection_center_after_connect"
             case .useKeychain: return "use_keyring"
+            case .requirePromptFocus: return "require_password_prompt_focus"
             }
         }
     }
@@ -318,7 +319,11 @@ final class SettingsController: NSViewController {
         case .windowsApp:
             addCard([row(.closeDeviceList, "Close device list after connecting", "Your remote desktop stays open.", showHint: true)])
         case .security:
-            addCard([row(.useKeychain, "Use system secure storage", "When off, passwords use an encrypted local file. Its key stays in the system credential store.", showHint: true)])
+            addCard([
+                row(.useKeychain, "Use system secure storage", "When off, passwords use an encrypted local file. Its key stays in the system credential store.", showHint: true),
+                row(.requirePromptFocus, "Only autofill when Windows App is in front",
+                    "When off, AutoLogin can fill a verified password prompt while you work in another app.")
+            ])
         case .twoFactor:
             if !updateServices {
                 addHeading("DEVICES")

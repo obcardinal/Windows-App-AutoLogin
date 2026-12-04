@@ -442,6 +442,7 @@ struct StoredAppSettingsWire {
     hide_menu_bar_icon: bool,
     show_menu_diagnostics: bool,
     close_connection_center_after_connect: bool,
+    require_password_prompt_focus: bool,
     use_keyring: bool,
     #[serde(rename = "reconnect_delay_secs")]
     _removed_reconnect_delay_secs: u64,
@@ -459,6 +460,7 @@ impl Default for StoredAppSettingsWire {
             show_menu_diagnostics: false,
             close_connection_center_after_connect: AppSettings::default()
                 .close_connection_center_after_connect,
+            require_password_prompt_focus: false,
             use_keyring: true,
             _removed_reconnect_delay_secs: 2,
             _removed_macos_app_name: None,
@@ -496,6 +498,7 @@ impl From<StoredAppConfigWire> for AppConfig {
                 close_connection_center_after_connect: stored
                     .settings
                     .close_connection_center_after_connect,
+                require_password_prompt_focus: stored.settings.require_password_prompt_focus,
                 use_keyring: stored.settings.use_keyring,
             },
         }
@@ -6084,6 +6087,7 @@ mod tests {
         assert!(!config.settings.hide_menu_bar_icon);
         assert!(!config.settings.show_menu_diagnostics);
         assert!(config.settings.close_connection_center_after_connect);
+        assert!(!config.settings.require_password_prompt_focus);
         let _ = std::fs::remove_dir_all(root);
     }
 
@@ -6155,6 +6159,8 @@ mod tests {
         config.settings.show_menu_diagnostics = true;
         assert!(config.settings.close_connection_center_after_connect);
         config.settings.close_connection_center_after_connect = false;
+        assert!(!config.settings.require_password_prompt_focus);
+        config.settings.require_password_prompt_focus = true;
         config.settings.use_keyring = false;
 
         for reconnect in [true, false] {

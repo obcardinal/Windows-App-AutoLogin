@@ -34,6 +34,7 @@ struct QueuedSettingsIntent {
     hide_menu_bar_icon: Option<bool>,
     show_menu_diagnostics: Option<bool>,
     close_connection_center_after_connect: Option<bool>,
+    require_password_prompt_focus: Option<bool>,
     use_keyring: Option<bool>,
 }
 
@@ -59,6 +60,9 @@ impl QueuedSettingsIntent {
         }
         if before.use_keyring != after.use_keyring {
             self.use_keyring = Some(after.use_keyring);
+        }
+        if before.require_password_prompt_focus != after.require_password_prompt_focus {
+            self.require_password_prompt_focus = Some(after.require_password_prompt_focus);
         }
     }
 
@@ -89,6 +93,11 @@ impl QueuedSettingsIntent {
         if self.use_keyring.is_none() && requested.use_keyring != latest.use_keyring {
             self.use_keyring = Some(latest.use_keyring);
         }
+        if self.require_password_prompt_focus.is_none()
+            && requested.require_password_prompt_focus != latest.require_password_prompt_focus
+        {
+            self.require_password_prompt_focus = Some(latest.require_password_prompt_focus);
+        }
     }
 
     fn apply_to(&self, authoritative: &AppSettings) -> AppSettings {
@@ -110,6 +119,9 @@ impl QueuedSettingsIntent {
         }
         if let Some(value) = self.use_keyring {
             rebased.use_keyring = value;
+        }
+        if let Some(value) = self.require_password_prompt_focus {
+            rebased.require_password_prompt_focus = value;
         }
         rebased.poll_interval_secs = FIXED_POLL_INTERVAL_SECS;
         rebased
@@ -224,6 +236,16 @@ pub fn show(ui: &mut egui::Ui, app: &mut AutoLoginApp) -> f32 {
                     hint,
                 );
                 preference_hint(ui, hint);
+                #[cfg(target_os = "macos")]
+                let changed = {
+                    row_divider(ui);
+                    preference_switch(
+                        ui,
+                        &mut settings.require_password_prompt_focus,
+                        "Only autofill when Windows App is in front",
+                        "When off, AutoLogin can fill a verified password prompt while you work in another app.",
+                    ) || changed
+                };
                 changed
             }),
             #[cfg(target_os = "macos")]
@@ -1284,6 +1306,10 @@ mod tests {
         render(vec![button(false)]);
         let security = render(vec![]);
         assert!(security.contains_key("Use system secure storage"));
+        assert_eq!(
+            security.contains_key("Only autofill when Windows App is in front"),
+            cfg!(target_os = "macos")
+        );
         assert!(!security.contains_key("Open at Login"));
         assert!(app.pending_settings_save.is_none());
         assert_eq!(app.settings_draft, app.config.settings);
@@ -1959,6 +1985,7 @@ mod tests {
         latest.hide_menu_bar_icon = true;
         latest.show_menu_diagnostics = true;
         latest.close_connection_center_after_connect = false;
+        latest.require_password_prompt_focus = true;
         latest.use_keyring = true;
 
         let mut authoritative = requested.clone();
@@ -1976,6 +2003,7 @@ mod tests {
         assert!(rebased.hide_menu_bar_icon);
         assert!(rebased.show_menu_diagnostics);
         assert!(!rebased.close_connection_center_after_connect);
+        assert!(rebased.require_password_prompt_focus);
         assert!(rebased.use_keyring);
         assert_eq!(rebased.poll_interval_secs, FIXED_POLL_INTERVAL_SECS);
     }

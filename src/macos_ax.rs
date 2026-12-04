@@ -122,6 +122,29 @@ pub(crate) struct ReconnectDesktop {
 }
 
 impl MacosInspection {
+    fn unique_prompt(
+        &self,
+        require_unique_window_title: bool,
+    ) -> anyhow::Result<Option<&MacosPrompt>> {
+        let Some(prompt) = unique_credential_candidate(
+            &self.prompts,
+            "Multiple matching credential prompts are visible",
+        )?
+        else {
+            return Ok(None);
+        };
+        if require_unique_window_title
+            && !window_title_binding_is_unique(
+                &self.window_titles,
+                prompt.target.process_id,
+                &prompt.target.window_title,
+            )
+        {
+            return Err(PromptEligibilityChanged("credential window title is ambiguous").into());
+        }
+        Ok(Some(prompt))
+    }
+
     pub(crate) fn foreground_session_presentation(&self) -> Option<SessionPresentation> {
         let target = self.target.as_ref().filter(|t| t.frontmost)?;
         let mut matching = self.session_windows.iter().filter(|entry| {
@@ -151,6 +174,7 @@ impl fmt::Debug for MacosWindowTitle {
 
 #[derive(Clone)]
 pub(crate) struct MacosPrompt {
+    pub(crate) require_focus: bool,
     pub(crate) target: MacosTarget,
     pub(crate) email: Option<String>,
     pub(crate) remote_pc: crate::remote_pc::PromptDestination,
@@ -185,6 +209,13 @@ impl fmt::Debug for MacosPrompt {
 }
 
 impl MacosPrompt {
+    pub(crate) fn standalone_window_handle(&self) -> isize {
+        if self.origin == PromptOrigin::Window {
+            return locked_session::window_id(&self.target_window).unwrap_or_default() as isize;
+        }
+        0
+    }
+
     #[cfg_attr(not(feature = "diagnostics-ui"), allow(dead_code))]
     pub(crate) fn password_field_focused(&self) -> Option<bool> {
         self.password_field.bool_attr(AX_FOCUSED)
@@ -193,6 +224,7 @@ impl MacosPrompt {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum MacosFillMethod {
+    Direct,
     Keyboard,
 }
 
@@ -222,6 +254,19 @@ pub(crate) struct MacosFillResult {
     pub(crate) filled_prompt: Option<MacosFilledPrompt>,
 }
 
+/// Positive evidence that the reserved form lost focus or its unique binding.
+/// Unavailable AX attributes and failed trust checks retain their normal errors.
+#[derive(Debug)]
+pub(crate) struct PromptEligibilityChanged(&'static str);
+
+impl fmt::Display for PromptEligibilityChanged {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.0)
+    }
+}
+
+impl std::error::Error for PromptEligibilityChanged {}
+
 #[derive(Debug)]
 pub(crate) struct MacosFillFailure {
     error: anyhow::Error,
@@ -241,6 +286,10 @@ impl MacosFillFailure {
             error,
             cleanup_prompt: Some(Box::new(cleanup_prompt)),
         }
+    }
+
+    pub(crate) fn eligibility_changed_before_write(&self) -> bool {
+        self.cleanup_prompt.is_none() && self.error.is::<PromptEligibilityChanged>()
     }
 
     pub(crate) fn cleanup_prompt(&self) -> Option<&MacosFilledPrompt> {
@@ -324,6 +373,7 @@ pub(crate) struct MacosSubmitResult {
 
 #[derive(Clone)]
 pub(crate) struct MacosSubmittedPrompt {
+    require_focus: bool,
     process_id: i32,
     window_title: String,
     email: String,
@@ -644,6 +694,15 @@ impl AxElement {
         }
     }
 
+    fn value_is_settable(&self) -> bool {
+        let attr = CFString::from_static_string(AX_VALUE);
+        let mut settable = 0;
+        let result = unsafe {
+            AXUIElementIsAttributeSettable(self.raw, attr.as_concrete_TypeRef(), &mut settable)
+        };
+        result == K_AX_ERROR_SUCCESS && settable != 0
+    }
+
     fn set_string_attr(&self, attr: &'static str, value: &str) -> bool {
         let attr = CFString::from_static_string(attr);
         let mut utf16 = zeroizing_utf16_buffer(value);
@@ -743,8 +802,8 @@ impl fmt::Debug for AxElement {
     }
 }
 
-pub(crate) fn inspect(app_name: &str) -> anyhow::Result<MacosInspection> {
-    inspect_process(app_name, None, None)
+pub(crate) fn inspect(app_name: &str, require_focus: bool) -> anyhow::Result<MacosInspection> {
+    inspect_process(app_name, None, None, require_focus)
 }
 
 pub(crate) fn suppressed_sheet_episode_has_visible_direct_sheet(
@@ -816,10 +875,47 @@ fn classify_suppressed_sheet_episode_presence(
     }
 }
 
+pub(crate) fn suppressed_credential_window_still_present(
+    trusted_process: &macos_identity::TrustedProcessInfo,
+    original_id: u32,
+) -> anyhow::Result<bool> {
+    let pid = trusted_process.pid;
+    // WindowServer includes windows on other Spaces, hidden and minimized windows.
+    // Consult AX as well: a rebuilt native dialog can acquire a different window ID.
+    match vm_activity::native_window_status(pid, original_id) {
+        vm_activity::WindowStatus::Current => return Ok(true),
+        vm_activity::WindowStatus::Incomplete => anyhow::bail!("window presence unavailable"),
+        vm_activity::WindowStatus::Gone => {}
+    }
+    let app = AxElement::application(pid).context("suppressed prompt application unavailable")?;
+    anyhow::ensure!(
+        app.process_id() == Some(pid) && app.bool_attr(AX_HIDDEN) == Some(false),
+        "suppressed prompt application is hidden or unavailable"
+    );
+    for window in app.array_attr_result(AX_WINDOWS)? {
+        anyhow::ensure!(window.process_id() == Some(pid), "window owner unavailable");
+        let id = locked_session::window_id(&window).context("window ID unavailable")?;
+        if id == original_id {
+            return Ok(true);
+        }
+        let subrole = window
+            .string_attr(AX_SUBROLE)
+            .context("window subrole unavailable")?;
+        if subrole == AX_DIALOG_SUBROLE
+            || subrole == AX_SYSTEM_DIALOG_SUBROLE
+            || !sheet_candidates_for_window(&window)?.is_empty()
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 fn inspect_process(
     app_name: &str,
     expected_process_id: Option<i32>,
     expected_window_title: Option<&str>,
+    require_focus: bool,
 ) -> anyhow::Result<MacosInspection> {
     let process_infos = trusted_process_infos_for_inspection(app_name, expected_process_id)?;
     if process_infos.is_empty() {
@@ -843,7 +939,16 @@ fn inspect_process(
         if app.process_id() != Some(process.pid) {
             continue;
         }
-        let app_frontmost = app.bool_attr(AX_FRONTMOST) == Some(true);
+        let frontmost = app.bool_attr(AX_FRONTMOST);
+        if require_focus
+            && expected_process_id.is_some()
+            && expected_window_title.is_some()
+            && frontmost == Some(false)
+        {
+            return Err(PromptEligibilityChanged("Windows App moved to the background").into());
+        }
+        let app_frontmost = frontmost == Some(true);
+        let app_hidden = is_hidden(&app);
         let windows = app
             .array_attr_result(AX_WINDOWS)
             .context("unable to enumerate trusted application windows")?;
@@ -857,6 +962,24 @@ fn inspect_process(
             .collect::<Vec<_>>();
         let selected_window_index =
             select_unique_foreground_index(app_frontmost, &window_foreground_states);
+        if require_focus && expected_process_id.is_some() {
+            if let (Some(expected_title), Some(index)) =
+                (expected_window_title, selected_window_index)
+            {
+                if visible_windows[index]
+                    .string_attr(AX_TITLE)
+                    .is_some_and(|actual| {
+                        !actual.trim().is_empty()
+                            && !actual.trim().eq_ignore_ascii_case(expected_title.trim())
+                    })
+                {
+                    return Err(PromptEligibilityChanged(
+                        "a different Windows App window is in front",
+                    )
+                    .into());
+                }
+            }
+        }
         if inspect_reconnect && app_frontmost && selected_window_index.is_none() {
             if let Some(index) = split_focus_index(&window_foreground_states) {
                 inspection.split_focus_desktop =
@@ -897,15 +1020,17 @@ fn inspect_process(
                 inspection.target = Some(target.clone());
             }
 
-            // Reading an AX subtree can expose unrelated remote-session
-            // content. Only the live foreground parent is eligible for
-            // credential-sheet inspection; background/session windows remain
-            // title-only metadata.
-            let visible_sheets = if window_frontmost {
-                sheet_candidates_for_window(window)?
-                    .into_iter()
-                    .filter(|sheet| !is_hidden(sheet) && element_is_direct_child_of(sheet, window))
-                    .collect::<Vec<_>>()
+            // On a session window inspect only its direct, native sheets. The VM's
+            // desktop subtree is never a password-prompt search surface.
+            let inspect_credentials = credential_window_is_eligible(
+                require_focus,
+                window_frontmost,
+                app_hidden,
+                window.bool_attr("AXMinimized") == Some(true),
+            ) && window.process_id() == Some(process.pid)
+                && role_matches(window, AX_WINDOW_ROLE);
+            let visible_sheets = if inspect_credentials {
+                visible_direct_sheets(window)?
             } else {
                 Vec::new()
             };
@@ -915,9 +1040,13 @@ fn inspect_process(
             // AXFocused=false while a companion sheet reports true, and both
             // omit AXMain. Select by the complete credential identity instead
             // of unreliable sheet-local foreground flags.
-            if let Some(prompt) =
-                unique_direct_sheet_prompt(&target, window, &visible_sheets, &process)?
-            {
+            if let Some(prompt) = unique_direct_sheet_prompt(
+                &target,
+                window,
+                &visible_sheets,
+                &process,
+                require_focus,
+            )? {
                 record_prompt_candidate(&mut inspection, prompt);
             }
 
@@ -931,7 +1060,7 @@ fn inspect_process(
                 });
             }
             if has_visible_sheet
-                || !window_frontmost
+                || !inspect_credentials
                 || !window_should_scan_for_prompt(window, &window_title)
             {
                 continue;
@@ -947,13 +1076,15 @@ fn inspect_process(
                 &window_elements,
                 PromptOrigin::Window,
                 &process,
+                require_focus,
             )? {
                 record_prompt_candidate(&mut inspection, prompt);
             }
         }
     }
 
-    inspection.prompt = preferred_unique_prompt(&inspection.prompts).cloned();
+    // Keep rejected candidates in the snapshot so ambiguity never counts as absence.
+    inspection.prompt = inspection.unique_prompt(true).ok().flatten().cloned();
     Ok(inspection)
 }
 
@@ -1044,6 +1175,7 @@ pub(crate) fn detect_visible_prompt(
     expected_process_id: Option<i32>,
     expected_window_title: Option<&str>,
     expected_email: Option<&str>,
+    require_focus: bool,
 ) -> anyhow::Result<Option<MacosPrompt>> {
     let retry_missing_scoped_prompt =
         scoped_prompt_retry_enabled(expected_process_id, expected_window_title, expected_email);
@@ -1054,6 +1186,7 @@ pub(crate) fn detect_visible_prompt(
                 expected_process_id,
                 expected_window_title,
                 expected_email,
+                require_focus,
             )
         },
         retry_missing_scoped_prompt,
@@ -1083,6 +1216,7 @@ fn retry_complete_prompt_detection<T>(
                 wait(PROMPT_DETECTION_RETRY_DELAY);
             }
             Ok(None) => return Ok(None),
+            Err(error) if error.is::<PromptEligibilityChanged>() => return Err(error),
             Err(error) if retries_started < PROMPT_DETECTION_MAX_RETRIES => {
                 retries_started += 1;
                 wait(PROMPT_DETECTION_RETRY_DELAY);
@@ -1099,44 +1233,49 @@ fn detect_visible_prompt_once(
     expected_process_id: Option<i32>,
     expected_window_title: Option<&str>,
     expected_email: Option<&str>,
+    require_focus: bool,
 ) -> anyhow::Result<Option<MacosPrompt>> {
-    let inspection = inspect_process(app_name, expected_process_id, expected_window_title)?;
-    let prompts = matching_prompt_candidates(
-        &inspection.prompts,
-        expected_process_id,
-        None,
-        expected_email,
-    )
-    .into_iter()
-    .filter(|prompt| prompt.target.frontmost)
-    .collect::<Vec<_>>();
-    let prompts = if expected_window_title.is_some() {
-        prompts
-            .iter()
-            .copied()
-            .filter(|prompt| {
-                prompt_window_title_matches(&prompt.target.window_title, expected_window_title)
-            })
-            .collect::<Vec<_>>()
+    // When focus does not identify a window, check for competing forms before
+    // applying the saved PID, title or email. A stale snapshot must not hide a
+    // second credential prompt that appeared since the original inspection.
+    let (scan_pid, scan_title) = if require_focus {
+        (expected_process_id, expected_window_title)
     } else {
-        prompts
+        (None, None)
     };
-    let [prompt] = prompts.as_slice() else {
-        if prompts.is_empty() {
-            return Ok(None);
-        }
-        anyhow::bail!("Multiple matching credential prompts are visible");
+    let inspection = inspect_process(app_name, scan_pid, scan_title, require_focus)?;
+    let Some(prompt) = inspection.unique_prompt(!require_focus || expected_email.is_none())? else {
+        return Ok(None);
     };
-    let prompt = (*prompt).clone();
-    if !window_title_binding_is_unique(
-        &inspection.window_titles,
-        prompt.target.process_id,
-        &prompt.target.window_title,
-    ) && expected_email.is_none()
-    {
-        anyhow::bail!("Multiple trusted target windows match the credential prompt title");
+    if !prompt_matches_expected(
+        prompt,
+        expected_process_id,
+        expected_window_title,
+        expected_email,
+    ) {
+        return Ok(None);
     }
-    Ok(Some(prompt))
+    Ok(Some(prompt.clone()))
+}
+
+fn credential_window_is_eligible(
+    require_focus: bool,
+    window_frontmost: bool,
+    app_hidden: bool,
+    window_minimized: bool,
+) -> bool {
+    !app_hidden && !window_minimized && (!require_focus || window_frontmost)
+}
+
+fn unique_credential_candidate<'a, T>(
+    candidates: &'a [T],
+    ambiguity: &'static str,
+) -> anyhow::Result<Option<&'a T>> {
+    match candidates {
+        [] => Ok(None),
+        [candidate] => Ok(Some(candidate)),
+        _ => Err(PromptEligibilityChanged(ambiguity).into()),
+    }
 }
 
 fn record_prompt_candidate(inspection: &mut MacosInspection, prompt: MacosPrompt) {
@@ -1179,44 +1318,6 @@ fn same_optional_element(left: Option<&AxElement>, right: Option<&AxElement>) ->
         (None, None) => true,
         _ => false,
     }
-}
-
-fn preferred_unique_prompt(prompts: &[MacosPrompt]) -> Option<&MacosPrompt> {
-    unique_frontmost_index(prompts.iter().map(|prompt| prompt.target.frontmost))
-        .map(|index| &prompts[index])
-}
-
-fn unique_frontmost_index(frontmost_states: impl IntoIterator<Item = bool>) -> Option<usize> {
-    let mut selected = None;
-    for (index, frontmost) in frontmost_states.into_iter().enumerate() {
-        if !frontmost {
-            continue;
-        }
-        if selected.is_some() {
-            return None;
-        }
-        selected = Some(index);
-    }
-    selected
-}
-
-fn matching_prompt_candidates<'a>(
-    prompts: &'a [MacosPrompt],
-    expected_process_id: Option<i32>,
-    expected_window_title: Option<&str>,
-    expected_email: Option<&str>,
-) -> Vec<&'a MacosPrompt> {
-    prompts
-        .iter()
-        .filter(|prompt| {
-            prompt_matches_expected(
-                prompt,
-                expected_process_id,
-                expected_window_title,
-                expected_email,
-            )
-        })
-        .collect()
 }
 
 fn window_title_binding_is_unique(
@@ -1297,15 +1398,23 @@ pub(crate) fn preflight_password_load_prompt(
     expected_window_title: &str,
     expected_prompt_origin: &str,
     expected_email: &str,
+    require_focus: bool,
 ) -> anyhow::Result<MacosVerifiedPrompt> {
     let verified_prompt = match verified_prompt {
-        Some(verified_prompt) => verified_prompt.clone(),
+        Some(verified_prompt) => {
+            anyhow::ensure!(
+                verified_prompt.prompt.require_focus == require_focus,
+                "credential prompt focus policy changed"
+            );
+            verified_prompt.clone()
+        }
         None => revalidate_prompt(
             app_name,
             expected_process_id,
             expected_window_title,
             expected_prompt_origin,
             expected_email,
+            require_focus,
         )?,
     };
 
@@ -1351,6 +1460,11 @@ pub(crate) fn fill_verified_password(
         expected_email,
     )
     .map_err(MacosFillFailure::before_write)?;
+    if (method == MacosFillMethod::Keyboard) != verified_prompt.prompt.require_focus {
+        return Err(MacosFillFailure::before_write(anyhow::anyhow!(
+            "credential prompt focus policy changed"
+        )));
+    }
     let password_field_role = verified_prompt.prompt.password_field_role.clone();
     let password_field_description_present = !verified_prompt
         .prompt
@@ -1375,10 +1489,35 @@ pub(crate) fn fill_verified_password(
     };
 
     let (method_used, password_field_focused, submit_button_ready_after_fill) = match method {
+        MacosFillMethod::Direct => {
+            guard().map_err(MacosFillFailure::before_write)?;
+            if !set_password_value(&prompt.password_field, password) {
+                // A failed AX reply can arrive after the client consumed the write.
+                // Keep the original handle for cleanup and never retry with keys.
+                return Err(MacosFillFailure::ambiguous_write(
+                    anyhow::anyhow!("could not confirm the direct secure-field write"),
+                    cleanup_prompt,
+                ));
+            }
+            if let Err(error) =
+                ensure_live_prompt_binding(app_name, &prompt, "post-fill verification")
+            {
+                return Err(MacosFillFailure::ambiguous_write(error, cleanup_prompt));
+            }
+            let ready = wait_for_prompt_submit_button_enabled(
+                &prompt,
+                Duration::from_millis(PASSWORD_FILL_READY_MS),
+            );
+            (
+                "ax_value",
+                prompt.password_field.bool_attr(AX_FOCUSED) == Some(true),
+                ready,
+            )
+        }
         MacosFillMethod::Keyboard => {
             ensure_live_prompt_window_title(&prompt, expected_window_title)
                 .map_err(MacosFillFailure::before_write)?;
-            ensure_revalidated_frontmost(prompt_is_frontmost_now(&prompt), "password insertion")
+            ensure_prompt_frontmost_for_automation(&prompt, "password insertion")
                 .map_err(MacosFillFailure::before_write)?;
             focus_password_field_in_prompt(&prompt, app_name, expected_process_id)
                 .map_err(MacosFillFailure::before_write)?;
@@ -1515,6 +1654,7 @@ pub(crate) fn submit_filled_prompt(
         "fast submit",
     )?;
     let submitted_prompt = MacosSubmittedPrompt {
+        require_focus: prompt.require_focus,
         process_id: prompt.target.process_id,
         window_title: prompt.target.window_title.clone(),
         email: filled_prompt.expected_email.clone(),
@@ -1528,8 +1668,8 @@ pub(crate) fn submit_filled_prompt(
     // revalidate the foreground prompt and trusted process before the
     // PID-targeted keyboard event; the password never enters the clipboard or
     // shell commands.
-    let enter_focus_ready =
-        focus_password_field_in_prompt(prompt, app_name, prompt.target.process_id).is_ok();
+    let enter_focus_ready = prompt.require_focus
+        && focus_password_field_in_prompt(prompt, app_name, prompt.target.process_id).is_ok();
     let enter_ready = if enter_focus_ready {
         guard()?;
         let focus_revalidated = revalidate_focused_password_field_for_keyboard(
@@ -1562,39 +1702,32 @@ pub(crate) fn submit_filled_prompt(
     // verified button as a fallback. An AX error is ambiguous because Windows
     // App can dispatch the press and then time out while opening the session;
     // preserve submit evidence so the post-check decides the outcome.
-    ensure_submit_side_effect_target_ready(
-        app_name,
-        prompt,
-        &button,
-        &filled_prompt.trusted_process,
-        &filled_prompt.expected_email,
-        &prompt.target.window_title,
-        "AXPress fallback submit",
-    )?;
-    guard()?;
-    if button.perform_action(AX_PRESS) {
-        return Ok(MacosSubmitResult {
-            submit_method: "axpress_fallback",
-            submit_status: "ok",
-            axpress_attempted: true,
-            axpress_result: "success",
-            enter_fallback_attempted: enter_ready,
-            enter_fallback_result: if enter_ready {
-                "creation_failed"
-            } else {
-                "focus_not_verified"
-            },
-            submitted_prompt: Some(submitted_prompt),
-        });
+    if prompt.require_focus {
+        ensure_submit_side_effect_target_ready(
+            app_name,
+            prompt,
+            &button,
+            &filled_prompt.trusted_process,
+            &filled_prompt.expected_email,
+            &prompt.target.window_title,
+            "AXPress fallback submit",
+        )?;
     }
-
+    guard()?;
+    let pressed = button.perform_action(AX_PRESS);
     Ok(MacosSubmitResult {
-        submit_method: "axpress_fallback",
-        submit_status: "unknown",
+        submit_method: if prompt.require_focus {
+            "axpress_fallback"
+        } else {
+            "axpress"
+        },
+        submit_status: if pressed { "ok" } else { "unknown" },
         axpress_attempted: true,
-        axpress_result: "reported_error",
+        axpress_result: if pressed { "success" } else { "reported_error" },
         enter_fallback_attempted: enter_ready,
-        enter_fallback_result: if enter_ready {
+        enter_fallback_result: if !prompt.require_focus {
+            "not_needed"
+        } else if enter_ready {
             "creation_failed"
         } else {
             "focus_not_verified"
@@ -1753,7 +1886,7 @@ fn ensure_submit_side_effect_target_ready(
         expected_trusted_process,
         "credential prompt process identity changed before submit side effect",
     )?;
-    ensure_revalidated_frontmost(prompt_is_frontmost_now(prompt), action)
+    ensure_live_prompt_binding(app_name, prompt, action)
 }
 
 pub(crate) fn post_check_state(
@@ -1764,6 +1897,7 @@ pub(crate) fn post_check_state(
     submitted_prompt: Option<&MacosSubmittedPrompt>,
     timeout: Duration,
 ) -> &'static str {
+    let require_focus = submitted_prompt.is_none_or(|prompt| prompt.require_focus);
     let started = Instant::now();
     let mut submitted_prompt_absent_since = None;
     let mut last_visible_prompt_state = None;
@@ -1771,7 +1905,9 @@ pub(crate) fn post_check_state(
         // Native identity or AX inspection failure is indeterminate. A
         // definitive process exit is represented by a successful inspection
         // with process_found == false and is classified inside this branch.
-        if let Ok(inspection) = inspect_process(app_name, Some(expected_process_id), None) {
+        if let Ok(inspection) =
+            inspect_process(app_name, Some(expected_process_id), None, require_focus)
+        {
             let prompt_presence = submitted_prompt.and_then(submitted_prompt_presence);
             let observed_at = Instant::now();
             submitted_prompt_absent_since = next_prompt_absence_since(
@@ -1862,10 +1998,9 @@ fn classify_post_submit_inspection(
     // element or read its windows; lack of AX data is not a process exit.
     let target_running = inspection.process_found;
     let has_session_for_expected_process = submitted_prompt.is_some_and(|submitted_prompt| {
-        let submitted_parent_is_unique_foreground =
-            submitted_parent_is_unique_foreground_target(inspection, submitted_prompt);
-        submitted_prompt_disappearance_confirmed
-            && submitted_parent_is_unique_foreground
+        let parent_confirmed = submitted_prompt_disappearance_confirmed
+            && submitted_parent_is_confirmed(inspection, submitted_prompt);
+        parent_confirmed
             && submitted_prompt_matches_expected(
                 submitted_prompt,
                 expected_process_id,
@@ -1876,7 +2011,7 @@ fn classify_post_submit_inspection(
                     && submitted_prompt_matches_session_window(
                         submitted_prompt,
                         session,
-                        submitted_parent_is_unique_foreground,
+                        parent_confirmed,
                     )
             })
     });
@@ -1920,13 +2055,12 @@ fn prompt_absence_dwell_confirmed(
 }
 
 fn submitted_prompt_presence(submitted_prompt: &MacosSubmittedPrompt) -> Option<bool> {
-    if submitted_prompt.target_window.process_id() != Some(submitted_prompt.process_id)
-        || submitted_prompt.prompt_container.process_id() != Some(submitted_prompt.process_id)
-    {
+    // A dismissed sheet may already be an invalid AX handle. Compare it
+    // against the trusted client's live relationships instead of querying it.
+    let app = AxElement::application(submitted_prompt.process_id)?;
+    if app.process_id() != Some(submitted_prompt.process_id) {
         return None;
     }
-
-    let app = AxElement::application(submitted_prompt.process_id)?;
     let windows = app.array_attr_checked(AX_WINDOWS)?;
     let current_target = windows
         .iter()
@@ -2048,7 +2182,7 @@ fn submitted_prompt_matches_expected(
 fn submitted_prompt_matches_session_window(
     submitted_prompt: &MacosSubmittedPrompt,
     session: &MacosWindowTitle,
-    submitted_parent_is_unique_foreground: bool,
+    parent_confirmed: bool,
 ) -> bool {
     // Windows App removes the attached credential sheet and turns the same
     // parent AXWindow into the remote session. Requiring a new AXWindow here
@@ -2064,28 +2198,48 @@ fn submitted_prompt_matches_session_window(
             .window
             .as_ref()
             .is_some_and(|window| window.same_element(&submitted_prompt.target_window)),
-        submitted_parent_is_unique_foreground,
+        parent_confirmed,
     )
 }
 
-fn submitted_parent_is_unique_foreground_target(
+fn submitted_parent_is_confirmed(
     inspection: &MacosInspection,
     submitted_prompt: &MacosSubmittedPrompt,
 ) -> bool {
-    let Some(target) = inspection.target.as_ref() else {
-        return false;
-    };
-    submitted_parent_target_identity_is_unique_foreground(
-        target.process_id,
-        &target.window_title,
-        target.frontmost,
+    let unique_title = window_title_binding_is_unique(
+        &inspection.window_titles,
         submitted_prompt.process_id,
         &submitted_prompt.window_title,
-        window_title_binding_is_unique(
-            &inspection.window_titles,
+    );
+    if !unique_title {
+        return false;
+    }
+    let foreground = inspection.target.as_ref().is_some_and(|target| {
+        submitted_parent_target_identity_is_unique_foreground(
+            target.process_id,
+            &target.window_title,
+            target.frontmost,
             submitted_prompt.process_id,
             &submitted_prompt.window_title,
-        ),
+            unique_title,
+        )
+    });
+    if foreground || submitted_prompt.require_focus {
+        return foreground;
+    }
+
+    // While the user works elsewhere the connection window may linger after
+    // its sheet disappears. Require the exact desktop to be listed as an
+    // open session by the client's own Window menu before reporting success.
+    let Some(app) = AxElement::application(submitted_prompt.process_id) else {
+        return false;
+    };
+    let Ok(sessions) = device_windows::session_entries(&app) else {
+        return false;
+    };
+    matches!(
+        device_windows::exact_session(&sessions, &submitted_prompt.window_title),
+        Ok(Some(_))
     )
 }
 
@@ -2112,10 +2266,10 @@ fn submitted_sheet_session_identity_matches(
     submitted_window_title: &str,
     session_window_title: &str,
     same_target_window: bool,
-    submitted_parent_is_unique_foreground: bool,
+    parent_confirmed: bool,
 ) -> bool {
     origin == PromptOrigin::Sheet
-        && submitted_parent_is_unique_foreground
+        && parent_confirmed
         && session_process_id == submitted_process_id
         && session_window_title
             .trim()
@@ -2152,6 +2306,7 @@ pub(crate) fn revalidate_visible_prompt(
     expected_window_title: &str,
     expected_prompt_origin: &str,
     expected_email: &str,
+    require_focus: bool,
 ) -> anyhow::Result<MacosVerifiedPrompt> {
     revalidate_prompt(
         app_name,
@@ -2159,6 +2314,7 @@ pub(crate) fn revalidate_visible_prompt(
         expected_window_title,
         expected_prompt_origin,
         expected_email,
+        require_focus,
     )
 }
 
@@ -2168,12 +2324,14 @@ fn revalidate_prompt(
     expected_window_title: &str,
     expected_prompt_origin: &str,
     expected_email: &str,
+    require_focus: bool,
 ) -> anyhow::Result<MacosVerifiedPrompt> {
     let Some(prompt) = detect_visible_prompt(
         app_name,
         Some(expected_process_id),
         Some(expected_window_title),
         Some(expected_email),
+        require_focus,
     )?
     else {
         anyhow::bail!("credential prompt disappeared before automation");
@@ -2182,7 +2340,10 @@ fn revalidate_prompt(
     if prompt.target.process_id != expected_process_id {
         anyhow::bail!("credential prompt process changed before automation");
     }
-    ensure_prompt_frontmost_for_automation(&prompt, "automation")?;
+
+    if require_focus {
+        ensure_prompt_frontmost_for_automation(&prompt, "automation")?;
+    }
     if !prompt
         .target
         .window_title
@@ -2232,7 +2393,7 @@ fn revalidate_prepared_prompt_for_fill(
         &prompt.prompt_root,
         "password field",
     )?;
-    ensure_prompt_frontmost_for_automation(prompt, "password insertion")?;
+
     if is_hidden(&prompt.target_window)
         || is_hidden(&prompt.prompt_root)
         || is_hidden(&prompt.password_field)
@@ -2261,7 +2422,13 @@ fn revalidate_prepared_prompt_for_fill(
         &verified_prompt.trusted_process,
         "credential prompt process identity changed before password insertion",
     )?;
-    ensure_revalidated_frontmost(prompt_is_frontmost_now(prompt), "password insertion")?;
+    if !prompt.require_focus {
+        anyhow::ensure!(
+            prompt.password_field.value_is_settable(),
+            "secure field does not support direct password entry"
+        );
+    }
+    ensure_live_prompt_binding(app_name, prompt, "password insertion")?;
     Ok(PreparedPromptForFill { trusted_process })
 }
 
@@ -2378,11 +2545,13 @@ fn focus_password_field_in_prompt(
 ) -> anyhow::Result<AxElement> {
     ensure_prompt_frontmost_for_automation(prompt, "password field focus")?;
     let field = verified_password_field_in_prompt(prompt, app_name, expected_process_id)?;
-    focus_password_field(&field, expected_process_id, &prompt.prompt_root)
-        .then_some(field)
-        .context(
-            "password field focus is not verified immediately before PID-targeted keyboard input",
-        )
+    if focus_password_field(&field, expected_process_id, &prompt.prompt_root) {
+        return Ok(field);
+    }
+    ensure_prompt_frontmost_for_automation(prompt, "password field focus")?;
+    anyhow::bail!(
+        "password field focus is not verified immediately before PID-targeted keyboard input"
+    )
 }
 
 fn verified_password_field_in_prompt(
@@ -2458,16 +2627,42 @@ fn revalidate_focused_password_field_for_keyboard(
     if field.bool_attr(AX_FOCUSED) != Some(true)
         || !application_focus_matches_field(&field, expected_process_id)
     {
+        ensure_prompt_frontmost_for_automation(prompt, action)?;
         anyhow::bail!("password field focus changed before {action}");
     }
     Ok(field)
+}
+
+fn ensure_live_prompt_binding(
+    app_name: &str,
+    prompt: &MacosPrompt,
+    action: &str,
+) -> anyhow::Result<()> {
+    if prompt.require_focus {
+        return ensure_prompt_frontmost_for_automation(prompt, action);
+    }
+
+    // Repeat discovery without narrowing by title/email first. It must still
+    // resolve to the original native objects even if windows have changed.
+    let live = detect_visible_prompt_once(app_name, None, None, None, false)?
+        .context("no unique native credential prompt for direct entry")?;
+    if !same_prompt_candidate(prompt, &live) {
+        return Err(
+            PromptEligibilityChanged("another credential prompt replaced the original").into(),
+        );
+    }
+    ensure_trusted_process_matches(
+        &live.trusted_process,
+        &prompt.trusted_process,
+        "credential process changed before direct entry",
+    )
 }
 
 fn ensure_prompt_frontmost_for_automation(
     prompt: &MacosPrompt,
     action: &str,
 ) -> anyhow::Result<()> {
-    ensure_revalidated_frontmost(prompt_is_frontmost_now(prompt), action)
+    ensure_revalidated_frontmost(prompt_is_frontmost_now(prompt)?, action)
 }
 
 fn ensure_revalidated_frontmost(frontmost: bool, action: &str) -> anyhow::Result<()> {
@@ -2478,17 +2673,23 @@ fn ensure_revalidated_frontmost(frontmost: bool, action: &str) -> anyhow::Result
     }
 }
 
-fn prompt_is_frontmost_now(prompt: &MacosPrompt) -> bool {
+fn prompt_is_frontmost_now(prompt: &MacosPrompt) -> anyhow::Result<bool> {
     let Some(app) = AxElement::application(prompt.target.process_id) else {
-        return false;
+        return Ok(false);
     };
     if app.process_id() != Some(prompt.target.process_id) {
-        return false;
+        return Ok(false);
     }
 
-    let app_frontmost = app.bool_attr(AX_FRONTMOST) == Some(true);
+    match app.bool_attr(AX_FRONTMOST) {
+        Some(true) => {}
+        Some(false) => {
+            return Err(PromptEligibilityChanged("Windows App moved to the background").into())
+        }
+        None => return Ok(false),
+    }
     let Ok(windows) = app.array_attr_result(AX_WINDOWS) else {
-        return false;
+        return Ok(false);
     };
     let visible_windows = windows
         .into_iter()
@@ -2498,44 +2699,38 @@ fn prompt_is_frontmost_now(prompt: &MacosPrompt) -> bool {
         .iter()
         .map(element_foreground_state)
         .collect::<Vec<_>>();
-    let Some(target_window) =
-        select_unique_foreground_index(app_frontmost, &window_foreground_states)
-            .and_then(|index| visible_windows.get(index))
+    let Some(target_window) = select_unique_foreground_index(true, &window_foreground_states)
+        .and_then(|index| visible_windows.get(index))
     else {
-        return false;
+        return Ok(false);
     };
-    if !target_window.same_element(&prompt.target_window)
-        || !element_has_ancestor(&prompt.prompt_root, &prompt.native_container)
-    {
-        return false;
+    if !target_window.same_element(&prompt.target_window) {
+        return Err(PromptEligibilityChanged("a different Windows App window is in front").into());
+    }
+    if !element_has_ancestor(&prompt.prompt_root, &prompt.native_container) {
+        return Ok(false);
     }
 
     match prompt.origin {
-        PromptOrigin::Window => {
-            prompt.native_container.same_element(target_window)
-                && window_should_scan_for_prompt(target_window, &prompt.target.window_title)
-        }
+        PromptOrigin::Window => Ok(prompt.native_container.same_element(target_window)
+            && window_should_scan_for_prompt(target_window, &prompt.target.window_title)),
         PromptOrigin::Sheet => sheet_prompt_is_uniquely_visible_now(prompt, target_window),
     }
 }
 
-fn sheet_prompt_is_uniquely_visible_now(prompt: &MacosPrompt, target_window: &AxElement) -> bool {
-    let Ok(sheet_candidates) = sheet_candidates_for_window(target_window) else {
-        return false;
-    };
-    let visible_direct_sheets = sheet_candidates
-        .into_iter()
-        .filter(|sheet| !is_hidden(sheet) && element_is_direct_child_of(sheet, target_window))
-        .collect::<Vec<_>>();
-    unique_direct_sheet_prompt(
+fn sheet_prompt_is_uniquely_visible_now(
+    prompt: &MacosPrompt,
+    target_window: &AxElement,
+) -> anyhow::Result<bool> {
+    let visible_direct_sheets = visible_direct_sheets(target_window)?;
+    Ok(unique_direct_sheet_prompt(
         &prompt.target,
         target_window,
         &visible_direct_sheets,
         &prompt.trusted_process,
-    )
-    .ok()
-    .flatten()
-    .is_some_and(|candidate| same_prompt_candidate(prompt, &candidate))
+        prompt.require_focus,
+    )?
+    .is_some_and(|candidate| same_prompt_candidate(prompt, &candidate)))
 }
 
 fn current_trusted_process_info(
@@ -2738,6 +2933,35 @@ fn clear_original_password_once(
         &filled_prompt.trusted_process,
         "credential prompt process identity changed before password cleanup",
     )?;
+    ensure_live_prompt_window_title(prompt, &prompt.target.window_title)?;
+    ensure_prompt_identity_text_still_matches(
+        prompt,
+        expected_process_id,
+        &filled_prompt.expected_email,
+        &prompt.target.window_title,
+        prompt.origin,
+        "password cleanup",
+    )?;
+    // Cleanup targets only the originally filled field. A different prompt
+    // becoming active does not authorize clearing a replacement control.
+    let app = AxElement::application(expected_process_id).context("cleanup process unavailable")?;
+    let windows = app.array_attr_result(AX_WINDOWS)?;
+    anyhow::ensure!(
+        windows
+            .iter()
+            .any(|w| w.same_element(&prompt.target_window))
+            && match prompt.origin {
+                PromptOrigin::Window =>
+                    prompt.native_container.same_element(&prompt.target_window)
+                        && window_should_scan_for_prompt(
+                            &prompt.target_window,
+                            &prompt.target.window_title
+                        ),
+                PromptOrigin::Sheet =>
+                    sheet_prompt_is_uniquely_visible_now(prompt, &prompt.target_window)?,
+            },
+        "original credential prompt changed before password cleanup"
+    );
     if set_password_value(&prompt.password_field, "") {
         Ok(())
     } else {
@@ -2757,15 +2981,27 @@ fn collect_elements(root: &AxElement) -> AxTraversal<AxElement> {
         };
     }
 
+    let pid = root.process_id();
     collect_descendants_bounded(root, AX_SEARCH_DEPTH, MAX_ELEMENT_COUNT, &mut |element| {
-        element
-            .optional_relationship_array_attr_result(AX_CHILDREN)
-            .map(|children| {
-                children
-                    .into_iter()
-                    .filter(|child| !is_hidden(child))
-                    .collect()
-            })
+        let pid = pid.context("credential form lost its process identity")?;
+        let mut native_children = Vec::new();
+        for child in element.optional_relationship_array_attr_result(AX_CHILDREN)? {
+            if child.process_id() != Some(pid) || is_hidden(&child) {
+                continue;
+            }
+            // Embedded web content and nested windows represent separate forms.
+            // Their controls cannot establish the enclosing native form's identity.
+            let role = child
+                .string_attr(AX_ROLE)
+                .context("credential element has no role")?;
+            if !matches!(
+                role.as_str(),
+                "AXWebArea" | "AXHTMLContent" | "AXRemoteElement" | AX_WINDOW_ROLE | AX_SHEET_ROLE
+            ) {
+                native_children.push(child);
+            }
+        }
+        Ok(native_children)
     })
 }
 
@@ -2865,11 +3101,27 @@ fn sheet_candidates_for_window(window: &AxElement) -> anyhow::Result<Vec<AxEleme
     Ok(sheets)
 }
 
+fn visible_direct_sheets(window: &AxElement) -> anyhow::Result<Vec<AxElement>> {
+    let pid = window
+        .process_id()
+        .context("credential window lost its process identity")?;
+    Ok(sheet_candidates_for_window(window)?
+        .into_iter()
+        .filter(|sheet| {
+            sheet.process_id() == Some(pid)
+                && role_matches(sheet, AX_SHEET_ROLE)
+                && !is_hidden(sheet)
+                && element_is_direct_child_of(sheet, window)
+        })
+        .collect())
+}
+
 fn unique_direct_sheet_prompt(
     target: &MacosTarget,
     target_window: &AxElement,
     visible_direct_sheets: &[AxElement],
     trusted_process: &macos_identity::TrustedProcessInfo,
+    require_focus: bool,
 ) -> anyhow::Result<Option<MacosPrompt>> {
     if visible_direct_sheets.len() > MAX_DIRECT_SHEET_COUNT {
         anyhow::bail!("too many direct credential sheet candidates are visible");
@@ -2880,24 +3132,21 @@ fn unique_direct_sheet_prompt(
         let sheet_elements = collect_elements(sheet)
             .into_complete_elements()
             .context("credential sheet AX tree traversal was incomplete")?;
-        let sheet_target = MacosTarget {
-            frontmost: true,
-            ..target.clone()
-        };
         candidates.push(prompt_from_elements(
-            sheet_target,
+            target.clone(),
             target_window,
             sheet,
             &sheet_elements,
             PromptOrigin::Sheet,
             trusted_process,
+            require_focus,
         )?);
     }
     match unique_true_index(candidates.iter().map(Option::is_some)) {
         UniqueTrueIndex::None => Ok(None),
         UniqueTrueIndex::One(index) => Ok(candidates.into_iter().nth(index).flatten()),
         UniqueTrueIndex::Multiple => {
-            anyhow::bail!("multiple credential sheet candidates are visible")
+            Err(PromptEligibilityChanged("multiple credential sheet candidates are visible").into())
         }
     }
 }
@@ -2931,6 +3180,7 @@ fn prompt_from_elements(
     elements: &[AxElement],
     origin: PromptOrigin,
     trusted_process: &macos_identity::TrustedProcessInfo,
+    require_focus: bool,
 ) -> anyhow::Result<Option<MacosPrompt>> {
     let prompt_body_text = collect_prompt_text("", elements);
     let Some(prompt_email) = extract_email_like(&prompt_body_text) else {
@@ -2939,59 +3189,64 @@ fn prompt_from_elements(
     if !prompt_identity_verified(&target.window_title, &prompt_body_text, origin) {
         return Ok(None);
     }
-    for password_field in password_field_candidates(elements) {
-        let Some((prompt_root, scoped_elements)) = select_credential_prompt_scope(
-            root,
-            &password_field,
-            &prompt_email,
-            &target.window_title,
-            origin,
-        )?
-        else {
-            continue;
-        };
-        let scoped_body_text = collect_prompt_text("", &scoped_elements);
-        if !scoped_prompt_matches(
-            &scoped_body_text,
-            &prompt_email,
-            &target.window_title,
-            origin,
-        ) {
-            continue;
-        }
-        let submit_button = select_prompt_submit_button(&scoped_elements);
-        if submit_button.is_none() {
-            return Ok(None);
-        }
-        let identity_text = prompt_text_snapshots(
-            &scoped_elements,
-            &prompt_email,
-            &target.window_title,
-            origin,
-        );
-
-        return Ok(Some(MacosPrompt {
-            remote_pc: native_credential_destination(
-                &scoped_elements,
-                &prompt_root,
-                target.process_id,
-            )?,
-            target,
-            email: Some(prompt_email),
-            password_field_description: element_label_text(&password_field),
-            password_field_role: element_role_text(&password_field),
-            origin,
-            trusted_process: trusted_process.clone(),
-            target_window: target_window.clone(),
-            native_container: root.clone(),
-            prompt_root,
-            password_field,
-            submit_button,
-            identity_text,
-        }));
+    let fields = password_field_candidates(elements);
+    let Some(password_field) = unique_credential_candidate(
+        &fields,
+        "credential form has multiple secure password fields",
+    )?
+    else {
+        return Ok(None);
+    };
+    let Some((prompt_root, scoped_elements)) = select_credential_prompt_scope(
+        root,
+        password_field,
+        &prompt_email,
+        &target.window_title,
+        origin,
+    )?
+    else {
+        return Ok(None);
+    };
+    let scoped_body_text = collect_prompt_text("", &scoped_elements);
+    if !scoped_prompt_matches(
+        &scoped_body_text,
+        &prompt_email,
+        &target.window_title,
+        origin,
+    ) {
+        return Ok(None);
     }
+    let submit_button = select_prompt_submit_button(&scoped_elements);
+    if submit_button.is_none() {
+        return Ok(None);
+    }
+    let identity_text = prompt_text_snapshots(
+        &scoped_elements,
+        &prompt_email,
+        &target.window_title,
+        origin,
+    );
 
-    Ok(None)
+    Ok(Some(MacosPrompt {
+        require_focus,
+        remote_pc: native_credential_destination(
+            &scoped_elements,
+            &prompt_root,
+            target.process_id,
+        )?,
+        target,
+        email: Some(prompt_email),
+        password_field_description: element_label_text(password_field),
+        password_field_role: element_role_text(password_field),
+        origin,
+        trusted_process: trusted_process.clone(),
+        target_window: target_window.clone(),
+        native_container: root.clone(),
+        prompt_root,
+        password_field: password_field.clone(),
+        submit_button,
+        identity_text,
+    }))
 }
 
 fn native_credential_destination(
@@ -3046,6 +3301,7 @@ fn select_credential_prompt_scope(
         let Some(current) = ancestor else {
             return Ok(None);
         };
+        ensure_element_within_prompt_root(&current, root, "credential scope")?;
         let scoped_elements = collect_elements(&current)
             .into_complete_elements()
             .context("credential prompt scope AX tree traversal was incomplete")?;
@@ -3859,6 +4115,11 @@ unsafe extern "C" {
         options: u32,
         values: *mut CFArrayRef,
     ) -> AXError;
+    fn AXUIElementIsAttributeSettable(
+        element: AXUIElementRef,
+        attribute: CFStringRef,
+        settable: *mut u8,
+    ) -> AXError;
     fn AXUIElementSetAttributeValue(
         element: AXUIElementRef,
         attribute: CFStringRef,
@@ -4261,7 +4522,7 @@ mod tests {
     }
 
     #[test]
-    fn password_insertion_uses_verified_pid_targeted_keyboard_events() {
+    fn strict_password_insertion_uses_verified_pid_targeted_keyboard_events() {
         let implementation = include_str!("macos_ax.rs")
             .split("#[cfg(test)]")
             .next()
@@ -4282,7 +4543,11 @@ mod tests {
         assert!(fill_verified_password.contains("send_text(expected_process_id, password)"));
         assert!(fill_verified_password.contains("KEYCODE_A"));
         assert!(fill_verified_password.contains("KEYCODE_DELETE"));
-        assert!(!fill_verified_password.contains("set_password_value("));
+        let keyboard = fill_verified_password
+            .split("MacosFillMethod::Keyboard =>")
+            .nth(1)
+            .unwrap();
+        assert!(!keyboard.contains("set_password_value("));
         assert!(sender.contains("CGEventPostToPid(target_process_id"));
         assert_eq!(
             sender.matches("CGEventPostToPid(target_process_id").count(),
@@ -4290,6 +4555,32 @@ mod tests {
         );
         assert!(!sender.contains("CGEventPost(CG_HID_EVENT_TAP"));
         assert!(sender.contains("zeroizing_utf16_buffer(text)"));
+    }
+
+    #[test]
+    fn direct_write_never_acquires_focus_or_falls_back_to_typing() {
+        let source = include_str!("macos_ax.rs");
+        let direct = source
+            .split("MacosFillMethod::Direct => {")
+            .nth(1)
+            .unwrap()
+            .split("MacosFillMethod::Keyboard => {")
+            .next()
+            .unwrap();
+        for forbidden in [
+            "focus_password_field",
+            "set_bool_attr",
+            "send_key",
+            "send_text",
+            "AX_PRESS",
+        ] {
+            assert!(!direct.contains(forbidden));
+        }
+        let write = direct.find("set_password_value(").unwrap();
+        assert!(direct[..write].contains("guard()"));
+        assert_eq!(direct.matches("set_password_value(").count(), 1);
+        assert!(direct[write..].contains("ambiguous_write"));
+        assert!(direct[write..].contains("ensure_live_prompt_binding("));
     }
 
     #[test]
@@ -4357,9 +4648,8 @@ mod tests {
             .nth(1)
             .and_then(|tail| tail.split("fn ensure_trusted_process_matches").next())
             .unwrap();
-        assert!(prepared_revalidation.contains(
-            "ensure_revalidated_frontmost(prompt_is_frontmost_now(prompt), \"password insertion\")"
-        ));
+        assert!(prepared_revalidation
+            .contains("ensure_live_prompt_binding(app_name, prompt, \"password insertion\")"));
     }
 
     #[test]
@@ -4447,21 +4737,83 @@ mod tests {
     }
 
     #[test]
-    fn sole_background_prompt_is_never_selected() {
-        assert_eq!(super::unique_frontmost_index([false]), None);
-        assert_eq!(super::unique_frontmost_index([false, true]), Some(1));
-        assert_eq!(super::unique_frontmost_index([true, true]), None);
+    fn known_focus_or_binding_loss_defers_to_the_monitor_without_immediate_retry() {
+        let mut probes = 0;
+        let error = super::retry_complete_prompt_detection::<()>(
+            || {
+                probes += 1;
+                Err(super::PromptEligibilityChanged("focus moved").into())
+            },
+            true,
+            |_| panic!("a new Monitor observation must reestablish eligibility"),
+        )
+        .unwrap_err();
+        assert_eq!(probes, 1);
+        assert!(super::MacosFillFailure::before_write(error).eligibility_changed_before_write());
+        assert!(
+            !super::MacosFillFailure::before_write(anyhow::anyhow!("AX unavailable"))
+                .eligibility_changed_before_write()
+        );
+    }
 
-        let implementation = include_str!("macos_ax.rs")
-            .split("#[cfg(test)]")
+    #[test]
+    fn credential_discovery_requires_a_unique_eligible_window() {
+        use super::{credential_window_is_eligible, unique_credential_candidate};
+        // Fixture values represent native credential windows and their actual
+        // foreground state, including two open VMs with the same account.
+        for (require_focus, window_states, expected) in [
+            (true, vec![false], Ok(None)),
+            (false, vec![false], Ok(Some(0))),
+            (true, vec![false, true], Ok(Some(1))),
+            (false, vec![false, true], Err(())),
+            (false, vec![false, false], Err(())),
+            (true, vec![true, true], Err(())),
+        ] {
+            let eligible: Vec<_> = window_states
+                .iter()
+                .enumerate()
+                .filter_map(|(id, &front)| {
+                    credential_window_is_eligible(require_focus, front, false, false).then_some(id)
+                })
+                .collect();
+            assert_eq!(
+                unique_credential_candidate(&eligible, "ambiguous windows")
+                    .map(|p| p.copied())
+                    .map_err(|_| ()),
+                expected
+            );
+        }
+        for require_focus in [true, false] {
+            assert!(!credential_window_is_eligible(
+                require_focus,
+                true,
+                true,
+                false
+            ));
+            assert!(!credential_window_is_eligible(
+                require_focus,
+                true,
+                false,
+                true
+            ));
+        }
+    }
+
+    #[test]
+    fn ambiguous_secure_fields_are_rejected_before_selecting_the_prompt_scope() {
+        let prompt = include_str!("macos_ax.rs")
+            .split("fn prompt_from_elements(")
+            .nth(1)
+            .unwrap()
+            .split("fn native_credential_destination(")
             .next()
             .unwrap();
-        let detector = implementation
-            .split("pub(crate) fn detect_visible_prompt")
-            .nth(1)
-            .and_then(|tail| tail.split("fn record_prompt_candidate").next())
-            .unwrap();
-        assert!(detector.contains(".filter(|prompt| prompt.target.frontmost)"));
+        let fields = prompt.find("password_field_candidates(elements)").unwrap();
+        let guard = prompt.find("unique_credential_candidate(").unwrap();
+        let scope = prompt.find("select_credential_prompt_scope(").unwrap();
+        assert!(fields < guard && guard < scope);
+        let two_fields = ["Current password", "New password"];
+        assert!(super::unique_credential_candidate(&two_fields, "ambiguous fields").is_err());
     }
 
     #[test]
@@ -4502,7 +4854,9 @@ mod tests {
         assert!(enter_submit < axpress_fallback);
         assert_eq!(fast_submit.matches("perform_action(AX_PRESS)").count(), 1);
         assert!(fast_submit.contains("submitted_prompt: Some(submitted_prompt)"));
-        assert!(fast_submit.contains("axpress_result: \"reported_error\""));
+        assert!(fast_submit.contains("\"reported_error\""));
+        assert!(fast_submit.contains("let enter_focus_ready = prompt.require_focus"));
+        assert!(fast_submit.contains("if enter_ready && send_key"));
         assert!(!fast_submit.contains("success_after_raise"));
     }
 
@@ -4661,10 +5015,7 @@ mod tests {
         let revalidation = implementation
             .split("fn revalidate_focused_password_field_for_keyboard(")
             .nth(1)
-            .and_then(|tail| {
-                tail.split("fn ensure_prompt_frontmost_for_automation(")
-                    .next()
-            })
+            .and_then(|tail| tail.split("fn ensure_live_prompt_binding(").next())
             .unwrap();
 
         assert_eq!(
@@ -4914,7 +5265,10 @@ mod tests {
             .and_then(|tail| tail.split("fn classify_post_submit_inspection").next())
             .unwrap();
 
-        assert!(post_check.contains("if let Ok(inspection) = inspect_process"));
+        assert!(post_check
+            .split_whitespace()
+            .collect::<String>()
+            .contains("ifletOk(inspection)=inspect_process("));
         assert!(!post_check.contains("Err(_) => return \"failed\""));
     }
 
@@ -5531,8 +5885,9 @@ mod tests {
             .nth(1)
             .and_then(|tail| tail.split("fn trusted_process_infos_for_inspection").next())
             .unwrap();
-        assert!(inspection.contains("let visible_sheets = if window_frontmost"));
-        assert!(inspection.contains("|| !window_frontmost"));
+        assert!(inspection.contains("let visible_sheets = if inspect_credentials"));
+        assert!(inspection.contains("|| !inspect_credentials"));
+        assert!(inspection.contains("|| !window_should_scan_for_prompt(window, &window_title)"));
     }
 
     #[test]

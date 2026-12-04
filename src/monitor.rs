@@ -86,7 +86,8 @@ impl AppMonitor {
 struct WindowInspection {
     process_found: Option<bool>,
     titles: Vec<WindowTitle>,
-    forms: Vec<FormInspection>,
+    candidate_count: usize,
+    selected_form: Option<FormInspection>,
 }
 
 #[cfg(target_os = "macos")]
@@ -99,6 +100,7 @@ struct WindowTitle {
 #[derive(Debug, Clone)]
 struct FormInspection {
     process_id: i32,
+    window_handle: isize,
     title: String,
     prompt_email: Option<String>,
     prompt_origin: &'static str,
@@ -108,8 +110,10 @@ struct FormInspection {
 fn check_status_macos_with_snapshot(
     config: &Config,
 ) -> (MonitorObservation, Option<MacosMonitorSnapshot>) {
-    let (inspection, snapshot) =
-        inspect_windows_app_macos_native_with_snapshot(&config.macos_app_name);
+    let (inspection, snapshot) = inspect_windows_app_macos_native_with_snapshot(
+        &config.macos_app_name,
+        config.require_password_prompt_focus,
+    );
     (observation_from_macos_inspection(&inspection), snapshot)
 }
 
@@ -118,7 +122,7 @@ fn check_status_macos_with_inspector<F>(config: &Config, inspect: F) -> MonitorO
 where
     F: FnOnce(&str, bool) -> WindowInspection,
 {
-    let inspection = inspect(&config.macos_app_name, true);
+    let inspection = inspect(&config.macos_app_name, config.require_password_prompt_focus);
     observation_from_macos_inspection(&inspection)
 }
 
@@ -151,19 +155,19 @@ fn status_from_macos_inspection(inspection: &WindowInspection) -> MonitorStatus 
         inspection.titles.len()
     );
 
-    if let [form] = inspection.forms.as_slice() {
+    if let (1, Some(form)) = (inspection.candidate_count, &inspection.selected_form) {
         debug!("Login dialog detected on macOS inside trusted Windows App process");
         return MonitorStatus::LoginWindowDetected {
             process_id: form.process_id,
-            window_handle: 0,
+            window_handle: form.window_handle,
             window_title: form.title.clone(),
             prompt_email: form.prompt_email.clone(),
             prompt_origin: form.prompt_origin.to_string(),
         };
     }
 
-    if inspection.forms.len() > 1 {
-        debug!("Multiple macOS login forms were reported; refusing ambiguous automation");
+    if inspection.candidate_count > 0 {
+        debug!("The macOS credential prompt could not be uniquely bound to its window");
         return MonitorStatus::Unknown;
     }
 
@@ -183,10 +187,14 @@ fn status_from_macos_inspection(inspection: &WindowInspection) -> MonitorStatus 
 #[cfg(target_os = "macos")]
 fn inspect_windows_app_macos_native_with_snapshot(
     app_name: &str,
+    require_focus: bool,
 ) -> (WindowInspection, Option<MacosMonitorSnapshot>) {
     // Share this single native traversal between status classification and
     // background no-prompt evidence.
-    window_inspection_with_snapshot_from_native_result(crate::macos_ax::inspect(app_name))
+    window_inspection_with_snapshot_from_native_result(crate::macos_ax::inspect(
+        app_name,
+        require_focus,
+    ))
 }
 
 #[cfg(target_os = "macos")]
@@ -196,20 +204,15 @@ fn window_inspection_with_snapshot_from_native_result(
     match native_result {
         Ok(inspection) => {
             let snapshot = macos_monitor_snapshot(&inspection);
-            // Preserve every foreground candidate for status classification.
-            // Exactly one candidate becomes LoginWindowDetected; multiple
-            // candidates remain Unknown instead of being misreported as a
-            // connected session when `inspection.prompt` is intentionally None.
-            let foreground_forms = inspection
-                .prompts
-                .iter()
-                .map(|prompt| FormInspection {
-                    process_id: prompt.target.process_id,
-                    title: prompt.target.window_title.clone(),
-                    prompt_email: prompt.email.clone(),
-                    prompt_origin: prompt.origin.as_str(),
-                })
-                .collect();
+            // Count rejected candidates as well. A title collision or multiple
+            // forms cannot be classified as a connected, unobstructed desktop.
+            let selected_form = inspection.prompt.as_ref().map(|prompt| FormInspection {
+                process_id: prompt.target.process_id,
+                window_handle: prompt.standalone_window_handle(),
+                title: prompt.target.window_title.clone(),
+                prompt_email: prompt.email.clone(),
+                prompt_origin: prompt.origin.as_str(),
+            });
             let window_inspection = WindowInspection {
                 // A trusted process may be running even when AX refuses the
                 // application/window lookup. Keep native process presence
@@ -221,7 +224,8 @@ fn window_inspection_with_snapshot_from_native_result(
                     .into_iter()
                     .map(|title| WindowTitle { title: title.title })
                     .collect(),
-                forms: foreground_forms,
+                candidate_count: snapshot.prompt_candidate_count,
+                selected_form,
             };
             (window_inspection, Some(snapshot))
         }
@@ -365,15 +369,16 @@ mod tests {
     fn check_status_macos_detects_login_window_from_inspection() {
         let config = Config {
             macos_app_name: crate::config::TARGET_APP_NAME.to_string(),
+            require_password_prompt_focus: false,
         };
 
-        let observation =
-            check_status_macos_with_inspector(&config, |_app_name, _include_form_text| {
-                inspection(
-                    vec![title(42, "Sign in")],
-                    vec![form(42, "Sign in", Some("user@example.com"))],
-                )
-            });
+        let observation = check_status_macos_with_inspector(&config, |_app_name, require_focus| {
+            assert!(!require_focus);
+            inspection(
+                vec![title(42, "Sign in")],
+                vec![form(42, "Sign in", Some("user@example.com"))],
+            )
+        });
 
         assert_eq!(
             observation.status,
@@ -386,6 +391,7 @@ mod tests {
     fn macos_only_verified_native_process_absence_is_definitive() {
         let config = Config {
             macos_app_name: crate::config::TARGET_APP_NAME.to_string(),
+            require_password_prompt_focus: false,
         };
 
         let running_but_ax_unavailable =
@@ -494,16 +500,17 @@ mod tests {
     }
 
     #[test]
-    fn native_status_conversion_keeps_all_prompt_candidates_fail_closed() {
-        let implementation = include_str!("monitor.rs");
-        let conversion = implementation
-            .split("fn window_inspection_with_snapshot_from_native_result(")
-            .nth(1)
-            .and_then(|tail| tail.split("fn macos_monitor_snapshot(").next())
-            .unwrap();
-
-        assert!(conversion.contains(".prompts\n                .iter()"));
-        assert!(!conversion.contains("inspection.prompt.as_ref()"));
+    fn unbound_credential_form_cannot_start_a_login_or_count_as_absence() {
+        let duplicate_title = "Finance Desktop 01";
+        let inspection = WindowInspection {
+            process_found: Some(true),
+            titles: vec![title(42, duplicate_title), title(42, duplicate_title)],
+            candidate_count: 1,
+            selected_form: None,
+        };
+        let observation = super::observation_from_macos_inspection(&inspection);
+        assert_eq!(observation.status, MonitorStatus::Unknown);
+        assert!(!observation.definitive_no_prompt);
     }
 
     fn login_status(
@@ -513,7 +520,7 @@ mod tests {
     ) -> MonitorStatus {
         MonitorStatus::LoginWindowDetected {
             process_id,
-            window_handle: 0,
+            window_handle: 84,
             window_title: window_title.to_string(),
             prompt_email: prompt_email.map(str::to_string),
             prompt_origin: "window".to_string(),
@@ -521,10 +528,17 @@ mod tests {
     }
 
     fn inspection(titles: Vec<WindowTitle>, forms: Vec<FormInspection>) -> WindowInspection {
+        let candidate_count = forms.len();
+        let selected_form = if candidate_count == 1 {
+            forms.into_iter().next()
+        } else {
+            None
+        };
         WindowInspection {
             process_found: Some(true),
             titles,
-            forms,
+            selected_form,
+            candidate_count,
         }
     }
 
@@ -537,6 +551,7 @@ mod tests {
     fn form(process_id: i32, title: &str, prompt_email: Option<&str>) -> FormInspection {
         FormInspection {
             process_id,
+            window_handle: 84,
             title: title.to_string(),
             prompt_email: prompt_email.map(str::to_string),
             prompt_origin: "window",
