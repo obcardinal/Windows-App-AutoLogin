@@ -92,11 +92,10 @@ enum SystemControls {
     Circles,
     CircleAndPower,
     AccessibilityAndCircle,
-    LanguageAndAccessibility,
+    LanguageAndAccessibility(&'static str),
     LanguageOnly,
     LanguageAndCircle,
     AccessibilityAtRight,
-    UnrelatedTextAndAccessibility,
     LanguageAboveAccessibility,
     AccessibilityAndLanguage,
     Swapped,
@@ -114,8 +113,14 @@ impl SystemControls {
                      L6 -2.7 Q7.5 -3.5 7 -4.5 Q6.5 -5.7 5.3 -5.0 L1.6 -3.4 Z"/>"#;
         const POWER: &str = r#"<path d="M0 -7.9 V-1.1 M-3.8 -5.6 A7.45 7.45 0 1 0 3.8 -5.6"/>"#;
         const CIRCLE: &str = r#"<circle r="7.5"/>"#;
-        const LANGUAGE: &str = r##"<text y="4.3" text-anchor="middle" font-family="Helvetica"
-            font-size="12" font-weight="600" fill="#f6f6f6" stroke="none">ENG</text>"##;
+        let label = match self {
+            Self::LanguageAndAccessibility(label) => label,
+            _ => "ENG",
+        };
+        let language = format!(
+            r##"<text y="4.3" text-anchor="middle" font-family="Helvetica"
+            font-size="12" font-weight="600" fill="#f6f6f6" stroke="none">{label}</text>"##
+        );
 
         let (left, right) = match self {
             Self::Both | Self::UpperRight => (ACCESSIBILITY, POWER),
@@ -125,18 +130,13 @@ impl SystemControls {
             Self::Circles => (CIRCLE, CIRCLE),
             Self::CircleAndPower => (CIRCLE, POWER),
             Self::AccessibilityAndCircle => (ACCESSIBILITY, CIRCLE),
-            Self::LanguageAndAccessibility | Self::LanguageAboveAccessibility => {
-                (LANGUAGE, ACCESSIBILITY)
+            Self::LanguageAndAccessibility(_) | Self::LanguageAboveAccessibility => {
+                (language.as_str(), ACCESSIBILITY)
             }
-            Self::LanguageOnly => (LANGUAGE, ""),
+            Self::LanguageOnly => (language.as_str(), ""),
             Self::AccessibilityAtRight => ("", ACCESSIBILITY),
-            Self::UnrelatedTextAndAccessibility => (
-                r##"<text y="4.3" text-anchor="middle" font-family="Helvetica" font-size="12"
-                           fill="#f6f6f6" stroke="none">YES</text>"##,
-                ACCESSIBILITY,
-            ),
-            Self::LanguageAndCircle => (LANGUAGE, CIRCLE),
-            Self::AccessibilityAndLanguage => (ACCESSIBILITY, LANGUAGE),
+            Self::LanguageAndCircle => (language.as_str(), CIRCLE),
+            Self::AccessibilityAndLanguage => (ACCESSIBILITY, language.as_str()),
             Self::Swapped => (POWER, ACCESSIBILITY),
         };
         let left_y = if matches!(self, Self::LanguageAboveAccessibility) {
@@ -552,19 +552,24 @@ fn relocated_directory_form_still_rejects_other_accounts_and_sign_in_methods() {
 }
 
 #[test]
-fn accessibility_and_power_controls_alone_do_not_identify_a_locked_account() {
-    // A guest can draw both bottom-right icons without presenting a sign-in form.
-    let icons = SystemControls::Both.svg(1366, 768, 1.);
-    let svg = format!(
-        r##"<svg xmlns="http://www.w3.org/2000/svg" width="1366" height="768">
-      <rect width="100%" height="100%" fill="#263452"/>
-      {icons}
-    </svg>"##
-    );
-    assert_eq!(
-        read_svg(&svg, 1366, 768, &["rowan.lee@example.test"]),
-        LockScreenObservation::Other
-    );
+fn bottom_right_controls_alone_do_not_identify_a_locked_account() {
+    for controls in [
+        SystemControls::Both,
+        SystemControls::LanguageAndAccessibility("УКР"),
+    ] {
+        let icons = controls.svg(1366, 768, 1.);
+        let svg = format!(
+            r##"<svg xmlns="http://www.w3.org/2000/svg" width="1366" height="768">
+                <rect width="100%" height="100%" fill="#263452"/>
+                {icons}
+            </svg>"##
+        );
+        assert_eq!(
+            read_svg(&svg, 1366, 768, &["rowan.lee@example.test"]),
+            LockScreenObservation::Other,
+            "{controls:?}"
+        );
+    }
 }
 
 #[test]
@@ -624,7 +629,7 @@ fn language_and_accessibility_identify_the_corner_when_power_is_hidden() {
             read(
                 (width, height),
                 editor,
-                LanguageAndAccessibility,
+                LanguageAndAccessibility("ENG"),
                 "Password",
                 "Work account"
             ),
@@ -638,14 +643,39 @@ fn language_and_accessibility_identify_the_corner_when_power_is_hidden() {
         (LanguageAboveAccessibility, "Password", "Work account"),
         (AccessibilityAndLanguage, "Password", "Work account"),
         (AccessibilityAtRight, "Password", "Work account"),
-        (UnrelatedTextAndAccessibility, "Password", "Work account"),
-        (LanguageAndAccessibility, "PIN", "Work account"),
-        (LanguageAndAccessibility, "Password", "Other user"),
+        (LanguageAndAccessibility("YES"), "Password", "Work account"),
+        (LanguageAndAccessibility("PIN"), "Password", "Work account"),
+        (LanguageAndAccessibility("XYZ"), "Password", "Work account"),
+        (LanguageAndAccessibility("ENG"), "PIN", "Work account"),
+        (LanguageAndAccessibility("ENG"), "Password", "Other user"),
     ] {
         assert_eq!(
             read((1366, 768), 300, controls, placeholder, tile),
             Other,
             "{controls:?}, {placeholder:?}, {tile:?}"
+        );
+    }
+}
+
+#[test]
+fn localized_layout_badges_identify_a_password_form_with_accessibility() {
+    for label in [
+        "DEU", "FRA", "POL", "ESP", "EST", "ISL", "CYM", "РУС", "УКР", "МОН",
+    ] {
+        assert_eq!(
+            read_editor(
+                (1366, 768),
+                300,
+                "Password",
+                "#3173d0",
+                GuestCaptions {
+                    system_controls: SystemControls::LanguageAndAccessibility(label),
+                    ..Default::default()
+                },
+                &[],
+            ),
+            LockScreenObservation::Password,
+            "{label}"
         );
     }
 }

@@ -14,7 +14,7 @@
 #include <stdatomic.h>
 #include <stdint.h>
 
-enum { OverviewText, MaskedField, VerifiedPlaceholder, EditorBounds, CornerText, AccountText, LayoutText,
+enum { OverviewText, MaskedField, VerifiedPlaceholder, EditorBounds, CornerText, AccountText, LayoutText, VerifiedLayoutMark,
        PairedAccountText = 8, EstimatedEditorBounds };
 enum { MaxOverviewLines = 64 };
 typedef void (*WaalTextVisitor)(void *, int, const char *, size_t, float, double, double, double, double);
@@ -612,12 +612,25 @@ static bool visitDetailText(CGImageRef source, CGRect pixels, double scale, int 
 
 // Some Windows desktops show the keyboard layout next to Accessibility when
 // Power is hidden. The slot is measured from the Accessibility glyph at guest DPI.
-static bool isEnglishLayoutIndicator(NSArray<VNRecognizedTextObservation *> *rows) {
+static bool isWindowsLayoutIndicator(NSArray<VNRecognizedTextObservation *> *rows) {
     if (rows.count != 1) return false;
+    // Windows InputSwitch uses Bcp47GetAbbreviation. Its display labels can
+    // differ from ISO codes (ESP, РУС) and use the layout's own script.
+    static NSSet<NSString *> *labels;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        labels = [NSSet setWithArray:@[
+            @"AFR", @"AZE", @"BOS", @"CAT", @"CES", @"CYM", @"DAN", @"DEU", @"ENG", @"ESP",
+            @"EST", @"EUS", @"FIN", @"FRA", @"GLE", @"GLG", @"HRV", @"HUN", @"IND", @"ISL",
+            @"ITA", @"LAV", @"LIT", @"MLT", @"MSA", @"NLD", @"NNO", @"NOB", @"POL", @"POR",
+            @"ROU", @"SLK", @"SLV", @"SQI", @"SRP", @"SWA", @"SWE", @"TGL", @"TUR", @"UZB",
+            @"VIE", @"БГР", @"БЛР", @"МОН", @"РУС", @"СРП", @"УКР",
+        ]];
+    });
     VNRecognizedTextObservation *row = rows.firstObject;
     VNRecognizedText *word = [row topCandidates:1].firstObject;
     CGRect box = row.boundingBox;
-    return word.confidence >= .80 && [word.string isEqualToString:@"ENG"] &&
+    return word.confidence >= .80 && [labels containsObject:word.string] &&
            fabs(CGRectGetMidX(box) - .5) <= .20 && fabs(CGRectGetMidY(box) - .5) <= .22 &&
            box.size.width >= .35 && box.size.width <= .90 &&
            box.size.height >= .26 && box.size.height <= .88;
@@ -928,7 +941,14 @@ static bool recognizeFrame(CGImageRef source, WaalTextVisitor visitor, void *con
         layout = CGRectIntegral(layout);
         double layoutScale = fmin(5.0, fmax(1.0, 32.0 / layout.size.height));
         layoutRows = readDetailText(source, &layout, layoutScale, visionFailed);
-        if (!isEnglishLayoutIndicator(layoutRows)) return true;
+        // On small windows Vision can miss compact labels such as ESP at 32px.
+        // Retry an empty read at a larger size, using the exact same guest pixels.
+        if (layoutRows && layoutRows.count == 0) {
+            double largerScale = fmin(5.0, fmax(1.0, 48.0 / layout.size.height));
+            if (largerScale > layoutScale)
+                layoutRows = readDetailText(source, &layout, largerScale, visionFailed);
+        }
+        if (!isWindowsLayoutIndicator(layoutRows)) return true;
     }
     CGRect name = CGRectMake(CGRectGetMidX(field) * w - 0.8 * ew,
                              (1.0 - CGRectGetMidY(field)) * h - 3.1 * eh,
@@ -950,7 +970,7 @@ static bool recognizeFrame(CGImageRef source, WaalTextVisitor visitor, void *con
         if (!overview || !visitOverview((__bridge CGImageRef)overview, masked, visitor, context, visionFailed))
             return false;
         if (layoutRows) {
-            if (!visitDetailResults(source, layout, layoutRows, LayoutText, visitor, context)) return false;
+            if (!visitDetailResults(source, layout, layoutRows, VerifiedLayoutMark, visitor, context)) return false;
         } else {
             CGRect layoutHint = CGRectMake(w - 0.38 * ew, h - 1.51 * eh, 0.13 * ew, 0.64 * eh);
             visitDetailText(source, layoutHint, detailScale, LayoutText, 1, visitor, context, visionFailed);

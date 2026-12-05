@@ -233,6 +233,7 @@ const EDITOR_BOUNDS: i32 = 3;
 const CORNER_TEXT: i32 = 4;
 const ACCOUNT_TEXT: i32 = 5;
 const LAYOUT_TEXT: i32 = 6;
+const VERIFIED_LAYOUT_MARK: i32 = 7;
 const ESTIMATED_EDITOR_BOUNDS: i32 = 9;
 
 extern "C" fn visit_line(
@@ -255,9 +256,8 @@ extern "C" fn visit_line(
             let text = str::from_utf8(utf8);
             let label = text.map_or(Label::Conflict, label);
             if kind == LAYOUT_TEXT && !matches!(label, Label::Conflict | Label::Address) {
-                // Windows displays the input language as a short uppercase
-                // abbreviation. Only a confident native read may clear a
-                // garbled reading of these same glyphs by fast OCR.
+                // This optional crop beside the power and accessibility icons
+                // has no independently verified keyboard indicator.
                 if label != Label::SmallMark
                     || confidence < 0.80
                     || !text.is_ok_and(|s| {
@@ -281,6 +281,9 @@ extern "C" fn visit_line(
                 label
             }
         }
+        // The native reader verified the indicator's spelling and its position
+        // beside Accessibility. Windows can display it in a non-Latin script.
+        VERIFIED_LAYOUT_MARK => Label::SmallMark,
         MASKED_FIELD => Label::MaskedField,
         VERIFIED_PLACEHOLDER => Label::Password,
         EDITOR_BOUNDS => Label::EditorBounds,
@@ -295,7 +298,7 @@ extern "C" fn visit_line(
         width,
         height,
     };
-    if kind == VERIFIED_PLACEHOLDER
+    if matches!(kind, VERIFIED_PLACEHOLDER | VERIFIED_LAYOUT_MARK)
         || (kind == ACCOUNT_TEXT && label == Label::Name)
         || (kind == LAYOUT_TEXT && label == Label::SmallMark)
     {
@@ -699,10 +702,10 @@ mod tests {
             mark,
         ];
         assert_eq!(classify(&frame), LockScreenObservation::Other);
-        let read = |lines: &mut Vec<Line>, text: &str, x: f64, confidence: f32| {
+        let read = |lines: &mut Vec<Line>, kind, text: &str, x: f64, confidence: f32| {
             visit_line(
                 (lines as *mut Vec<Line>).cast(),
-                LAYOUT_TEXT,
+                kind,
                 text.as_ptr(),
                 text.len(),
                 confidence,
@@ -712,9 +715,15 @@ mod tests {
                 mark.height,
             );
         };
-        let mut verified = frame.clone();
-        read(&mut verified, "ENG", mark.x, 1.0);
-        assert_eq!(classify(&verified), LockScreenObservation::Password);
+        for (kind, text) in [(LAYOUT_TEXT, "ENG"), (VERIFIED_LAYOUT_MARK, "УКР")] {
+            let mut verified = frame.clone();
+            read(&mut verified, kind, text, mark.x, 1.0);
+            assert_eq!(classify(&verified), LockScreenObservation::Password);
+            let mut conflict = frame.clone();
+            conflict.last_mut().unwrap().label = Label::Conflict;
+            read(&mut conflict, kind, text, mark.x, 1.0);
+            assert_eq!(classify(&conflict), LockScreenObservation::Other);
+        }
         for (text, x, confidence) in [
             ("PIN", mark.x, 1.0),
             ("Other user", mark.x, 1.0),
@@ -723,13 +732,9 @@ mod tests {
             ("EN6G", mark.x, 1.0),
         ] {
             let mut lines = frame.clone();
-            read(&mut lines, text, x, confidence);
+            read(&mut lines, LAYOUT_TEXT, text, x, confidence);
             assert_eq!(classify(&lines), LockScreenObservation::Other);
         }
-        let mut conflict = frame;
-        conflict.last_mut().unwrap().label = Label::Conflict;
-        read(&mut conflict, "ENG", mark.x, 1.0);
-        assert_eq!(classify(&conflict), LockScreenObservation::Other);
     }
 
     #[test]
