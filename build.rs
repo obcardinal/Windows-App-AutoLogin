@@ -53,6 +53,7 @@ fn main() {
         println!("cargo:rerun-if-changed=src/macos_model_cache_watch.m");
         println!("cargo:rerun-if-changed=src/macos_vm_mouse.h");
         println!("cargo:rerun-if-changed=src/macos_vm_mouse.m");
+        println!("cargo:rerun-if-changed=src/macos_mcp_volume.m");
         let mut native = cc::Build::new();
         native
             .file(bridge)
@@ -61,6 +62,7 @@ fn main() {
             .file("src/macos_guest_viewport.m")
             .file("src/macos_model_cache_watch.m")
             .file("src/macos_vm_mouse.m")
+            .file("src/macos_mcp_volume.m")
             .file("macos/NativeUI/Password.m")
             .flag("-fobjc-arc")
             .flag("-fblocks")
@@ -84,6 +86,7 @@ fn main() {
         println!("cargo:rustc-link-arg=-Wl,-weak_framework,ScreenCaptureKit");
         println!("cargo:rustc-link-lib=framework=Vision");
         println!("cargo:rustc-link-lib=framework=CoreServices");
+        println!("cargo:rustc-link-lib=framework=DiskArbitration");
     }
     let icon = Path::new("assets/icon.png");
     let tray_icon = Path::new("assets/icon_tray.png");

@@ -4,7 +4,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
 use objc2_app_kit::NSWorkspace;
-use objc2_foundation::{NSBundle, NSString};
+use objc2_foundation::{NSBundle, NSString, NSURL};
 
 #[derive(Debug, Copy, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum Provider {
@@ -117,12 +117,25 @@ impl Provider {
                 &["Hermes.app", "Hermes Agent.app"],
             ),
         };
-        // LaunchServices also resolves moved or renamed bundles, even when closed.
-        let registered = identifiers.iter().filter_map(|id| {
-            NSWorkspace::sharedWorkspace()
-                .URLForApplicationWithBundleIdentifier(&NSString::from_str(id))
-                .and_then(|url| url.to_file_path())
-        });
+        // A mounted installer can be the preferred copy even when a moved or
+        // renamed installation is also registered.
+        let workspace = NSWorkspace::sharedWorkspace();
+        let registered = identifiers
+            .iter()
+            .flat_map(|id| {
+                let id = NSString::from_str(id);
+                if objc2::available!(macos = 12.0) {
+                    workspace
+                        .URLsForApplicationsWithBundleIdentifier(&id)
+                        .to_vec()
+                } else {
+                    workspace
+                        .URLForApplicationWithBundleIdentifier(&id)
+                        .into_iter()
+                        .collect()
+                }
+            })
+            .filter_map(|url| url.to_file_path());
         let application_dirs = [
             Some(PathBuf::from("/Applications")),
             home.map(|h| h.join("Applications")),
@@ -173,7 +186,28 @@ impl Provider {
 }
 
 fn executable(path: &Path) -> bool {
-    fs::metadata(path).is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
+    if !fs::metadata(path)
+        .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
+    {
+        return false;
+    }
+    // Resolve launcher and directory symlinks before checking their location.
+    let Ok(target) = fs::canonicalize(path) else {
+        return false;
+    };
+    if target
+        .components()
+        .any(|part| matches!(part.as_os_str().to_str(), Some(".Trash" | ".Trashes")))
+    {
+        return false;
+    }
+    unsafe extern "C" {
+        fn waal_mcp_on_installer_image(url: &NSURL) -> bool;
+    }
+    NSURL::from_file_path(target).is_some_and(|url| {
+        // The native helper borrows this live URL only for the synchronous call.
+        !unsafe { waal_mcp_on_installer_image(&url) }
+    })
 }
 
 fn claude_desktop_has_code(version: &str) -> bool {
@@ -270,6 +304,33 @@ mod tests {
         symlink(cursor.join("agent"), &agent).unwrap();
         assert!(Provider::Cursor.has_cli(&dirs));
         assert!(!Provider::Codex.has_cli(&dirs));
+    }
+
+    #[test]
+    fn a_launcher_pointing_into_the_trash_is_not_an_installed_client() {
+        let root = tempfile::tempdir().unwrap();
+        let dirs = [root.path().join("bin")];
+        fs::create_dir(&dirs[0]).unwrap();
+        let trash = root.path().join(".Trash");
+        fs::create_dir(&trash).unwrap();
+        let target = trash.join("hermes");
+        fs::write(&target, b"").unwrap();
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o755)).unwrap();
+        symlink(target, dirs[0].join("hermes")).unwrap();
+        assert!(!Provider::Hermes.has_cli(&dirs));
+    }
+
+    #[test]
+    #[ignore = "requires WAAL_TEST_INSTALLER_EXECUTABLE on a mounted read-only disk image"]
+    fn a_runnable_copy_on_an_installer_image_does_not_count_as_installed() {
+        let target = PathBuf::from(std::env::var_os("WAAL_TEST_INSTALLER_EXECUTABLE").unwrap());
+        let metadata = fs::metadata(&target).unwrap();
+        assert!(metadata.is_file() && metadata.permissions().mode() & 0o111 != 0);
+        assert!(!executable(&target));
+
+        let root = tempfile::tempdir().unwrap();
+        symlink(target, root.path().join("t3")).unwrap();
+        assert!(!Provider::T3Code.has_cli(&[root.path().to_owned()]));
     }
 
     #[test]
