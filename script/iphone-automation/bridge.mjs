@@ -117,6 +117,7 @@ export async function createIphoneSession({ signal, timeoutMs = 150000, onStatus
   }
   const controller = new AbortController();
   const activeSignal = signal ? AbortSignal.any([signal, controller.signal]) : controller.signal;
+  const commandSignal = limit => limit ? AbortSignal.any([activeSignal, limit]) : activeSignal;
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   timer.unref();
   let server;
@@ -220,15 +221,17 @@ export async function createIphoneSession({ signal, timeoutMs = 150000, onStatus
     activeSignal.throwIfAborted();
     status('iphone_connected');
     return {
-      request: async (method, route, body) => {
-        activeSignal.throwIfAborted();
+      request: async (method, route, body, limit) => {
+        const signal = commandSignal(limit);
+        signal.throwIfAborted();
         if (closePromise || !['GET', 'POST', 'DELETE'].includes(method)) throw new AutomationError('session_closed', 'The iPhone session is closed.');
-        return requestJson(base, method, `/session/${sessionId}${validateSessionPath(route)}`, body, activeSignal);
+        return requestJson(base, method, `/session/${sessionId}${validateSessionPath(route)}`, body, signal);
       },
-      execute: async (name, args = {}) => {
-        activeSignal.throwIfAborted();
+      execute: async (name, args = {}, limit) => {
+        const signal = commandSignal(limit);
+        signal.throwIfAborted();
         if (closePromise) throw new AutomationError('session_closed', 'The iPhone session is closed.');
-        return requestJson(base, 'POST', `/session/${sessionId}/execute/sync`, { script: name, args: [args] }, activeSignal);
+        return requestJson(base, 'POST', `/session/${sessionId}/execute/sync`, { script: name, args: [args] }, signal);
       },
       close,
     };

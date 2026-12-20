@@ -2,10 +2,11 @@
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createIphoneSession } from './bridge.mjs';
-import { assistNumberMatch, verifiedAuthenticatorLayout } from './authenticator.mjs';
+import { assistNumberMatch, restorePreviousApp, verifiedAuthenticatorLayout } from './authenticator.mjs';
 import { AutomationError } from './support.mjs';
 
 const MAX_LINE_BYTES = 4096;
+const RETURN_TO_APP_MS = 4000;
 const ACTIONS_BY_STEP = ['open_authenticator', 'enter_number', 'submit_number'];
 const PHASES = new Set(['waiting_for_device', 'waiting_for_unlock', 'lock_state_unavailable',
   'preparing_iphone_runner', 'starting_iphone_runner', 'starting_iphone_connection', 'iphone_connected', 'waiting_for_authenticator',
@@ -192,9 +193,23 @@ export async function runRequest({ input = process.stdin, output = process.stdou
       onStatus: ({ phase }) => protocol.status(phase) });
     const remaining = Math.floor(deadline - performance.now());
     if (remaining < 1000 || protocol.failure) throw protocol.failure ?? error('challenge_expired');
+    let previousBundle;
     const result = await assist({ session, layout, request: { ...request, expires_in_ms: remaining },
+      onPreviousApp: bundleId => { previousBundle = bundleId; },
       authorize: action => protocol.authorize(action), onStatus: phase => protocol.status(phase), signal: controller.signal });
     await protocol.complete(result);
+    // Approve may still require Face ID. Only finish from the Mac releases the screen.
+    clearTimeout(timer);
+    const navigation = new AbortController();
+    const stopNavigation = () => navigation.abort();
+    timer = setTimeout(stopNavigation, RETURN_TO_APP_MS);
+    input.once('end', stopNavigation);
+    try {
+      if (previousBundle !== undefined && !input.readableEnded && !protocol.failure) {
+        await restorePreviousApp(session, layout, previousBundle, navigation.signal);
+      }
+    } catch { /* Navigation cannot change the submission result or bypass cleanup. */ }
+    finally { input.removeListener('end', stopNavigation); }
   } catch (cause) {
     const code = protocol.failure?.code ?? cause?.code;
     terminalError = ERROR_CODES.has(code) ? code : 'helper_failed';

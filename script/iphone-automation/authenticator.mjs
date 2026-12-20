@@ -71,14 +71,61 @@ function elementId(value) {
   return id;
 }
 
-async function matches(session, predicate) {
-  const values = await session.request('POST', '/elements', { using: '-ios predicate string', value: predicate });
+async function matches(session, predicate, signal) {
+  const values = await session.request('POST', '/elements', { using: '-ios predicate string', value: predicate }, signal);
   if (!Array.isArray(values) || values.length > 32) throw failure('ambiguous_authenticator_screen');
   return values.map(elementId);
 }
 
 async function unlocked(session) {
   if (await session.execute('mobile: isLocked') !== false) throw failure('phone_locked');
+}
+
+// Keep only the foreground bundle ID, never the app's name or process arguments.
+async function previousAppBundle(session) {
+  try {
+    const { bundleId } = await session.execute('mobile: activeAppInfo', {}, AbortSignal.timeout(1500));
+    if (typeof bundleId !== 'string' || bundleId.length > 255 || !/^[a-z0-9-]+(?:\.[a-z0-9-]+)+$/i.test(bundleId)) return null;
+    const id = bundleId.toLowerCase();
+    if (id === AUTHENTICATOR_BUNDLE || id === 'com.apple.springboard'
+        || id.endsWith('.webdriveragentrunner') || id.endsWith('.xctrunner')) return null;
+    return bundleId;
+  } catch {
+    // An unavailable foreground app should not prevent sign-in.
+    return null;
+  }
+}
+
+/** Navigation is optional and only runs after the desktop releases the request. */
+export async function restorePreviousApp(session, layout, bundleId, signal) {
+  const execute = (command, args = {}) => session.execute(command, args, signal);
+  const stillInAuthenticator = async () => await execute('mobile: isLocked') === false
+    && (await execute('mobile: activeAppInfo'))?.bundleId === AUTHENTICATOR_BUNDLE;
+  const canLeave = async () => {
+    if (!await stillInAuthenticator()) return false;
+    const pending = await matches(session, [
+      "type == 'XCUIElementTypeAlert' AND visible == 1",
+      exactSelector('XCUIElementTypeTextField', layout.number_field.attribute, layout.number_field.value),
+      exactSelector('XCUIElementTypeButton', layout.submit_button.attribute, layout.submit_button.value),
+    ].map(predicate => `(${predicate})`).join(' OR '), signal);
+    return pending.length === 0;
+  };
+  if (!await canLeave()) return;
+
+  // XCTest states 2 and 3 mean suspended or running in the background, 4 is foreground.
+  // Never cold-launch an app that the user or iOS has closed.
+  const state = bundleId ? await execute('mobile: queryAppState', { bundleId }).catch(() => null) : null;
+  if (state === 4 || !await stillInAuthenticator()) return;
+  if (state === 2 || state === 3) {
+    try {
+      await execute('mobile: activateApp', { bundleId });
+      return;
+    } catch {
+      // A lost response can mean activation succeeded. Recheck before Home.
+      if (!await canLeave() || !await stillInAuthenticator()) return;
+    }
+  }
+  await execute('mobile: pressButton', { name: 'home' });
 }
 
 async function readFieldValue(session, field, layout) {
@@ -144,7 +191,7 @@ async function verifyFieldBeforeEntry(session, layout, account) {
 }
 
 /** A single attempt. Mutating operations are never automatically retried. */
-export async function assistNumberMatch({ session, layout, request, authorize, onStatus = () => {}, signal,
+export async function assistNumberMatch({ session, layout, request, authorize, onStatus = () => {}, onPreviousApp, signal,
   now = () => performance.now(), wait = milliseconds => delay(milliseconds, undefined, { signal }) }) {
   requireLayout(layout);
   const deadline = now() + request.expires_in_ms;
@@ -160,6 +207,7 @@ export async function assistNumberMatch({ session, layout, request, authorize, o
   current();
   await unlocked(session);
   const openPermit = await permit('open_authenticator');
+  onPreviousApp?.(await previousAppBundle(session));
   await unlocked(session);
   freshPermit(openPermit);
   await session.execute('mobile: launchApp', { bundleId: AUTHENTICATOR_BUNDLE, asAppUnderTest: true });

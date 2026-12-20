@@ -15,6 +15,9 @@ use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
 
 const LIFETIME: Duration = Duration::from_secs(120);
+const HELPER_CLEANUP: Duration = Duration::from_secs(12);
+// Matches RETURN_TO_APP_MS in run-request.mjs, only after an explicit finish.
+const RETURN_TO_APP: Duration = Duration::from_secs(4);
 const MAX_LINE: usize = 4096;
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -357,7 +360,7 @@ impl Drop for HelperProcess {
         // EOF is the normal cancellation/cleanup path. Give the helper time to
         // close WDA and its owned Appium group before terminating a stuck runner.
         self.input.take();
-        let deadline = Instant::now() + Duration::from_secs(12);
+        let deadline = Instant::now() + HELPER_CLEANUP;
         while matches!(self.child.try_wait(), Ok(None)) && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(50));
         }
@@ -497,7 +500,7 @@ pub(crate) fn assist(
                         .map_err(|_| Reason::HelperIoFailed)?;
                         protocol.finish().map_err(|_| Reason::ProtocolError)?;
                         trace.advance(Stage::ClosingSession);
-                        cleanup_deadline = Some(Instant::now() + Duration::from_secs(12));
+                        cleanup_deadline = Some(Instant::now() + RETURN_TO_APP + HELPER_CLEANUP);
                     }
                 } else if matches!(
                     protocol,

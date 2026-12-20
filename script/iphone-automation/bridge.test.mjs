@@ -189,6 +189,26 @@ test('abort after handoff deletes the session and closes once, including repeate
   assert.equal(state.wdaStopped, 1);
 });
 
+test('a navigation deadline stops in-flight and subsequent commands but leaves cleanup available', async t => {
+  initialize(t);
+  const session = await createIphoneSession();
+  const navigation = new AbortController();
+  state.fetch = async (_url, { signal }) => new Promise((_resolve, reject) => {
+    signal.addEventListener('abort', () => reject(signal.reason), { once: true });
+  });
+  const pending = session.request('POST', '/elements', {}, navigation.signal);
+  navigation.abort();
+  await assert.rejects(pending, { code: 'cancelled' });
+  state.fetch = null;
+  const sent = state.routes.length;
+  await assert.rejects(session.execute('mobile: pressButton', { name: 'home' }, navigation.signal), { name: 'AbortError' });
+  assert.equal(state.routes.length, sent);
+  assert.equal(await session.execute('mobile: isLocked'), false);
+  await session.close();
+  assert.equal(state.deleted, 1);
+  assert.equal(state.released, 1);
+});
+
 test('server failures do not expose page content or entered values', async t => {
   initialize(t);
   const session = await createIphoneSession();

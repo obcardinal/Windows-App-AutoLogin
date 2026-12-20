@@ -27,6 +27,14 @@ allows up to ten seconds for its phone checks.
 The user enters the iPhone passcode and performs Face ID on the phone. Developer
 Mode, Appium, and XCUITest do not bypass either. A submitted request is not reported
 as a verified successful sign-in: complete any required confirmation on the iPhone.
+
+After **Approve**, the helper waits until the Mac no longer sees the same pending
+request. If Authenticator is still in front and the approval screen has cleared,
+the helper returns to the app you were using. If there was no other app or it
+is no longer running, the helper goes to the Home Screen. Locking the phone,
+switching apps yourself, or leaving a confirmation open prevents the switch.
+The helper keeps the previous app’s bundle ID in memory only for this attempt.
+
 The Mac progress panel has **Cancel**. Stopping Monitor, opening Settings, or
 editing account configuration cancels current assistance and waits for its helper
 to finish closing before making the configuration available to another attempt.
@@ -61,7 +69,9 @@ three intervals:
   observes that the desktop challenge is no longer pending. This interval can
   include Face ID and the desktop response.
 - From `cleanup_requested` to the final `elapsed_ms` of a submitted attempt,
-  the helper closes the session and its process exits.
+  the helper spends up to four seconds returning to the previous app or Home
+  Screen, then closes the session and exits. A failed return does not retry
+  **Approve** or change the submission result.
 
 An attempt that ends earlier omits the later milestones. The clock starts after
 Monitor recognizes the sign-in request. A separate `detection_scan_ms` field

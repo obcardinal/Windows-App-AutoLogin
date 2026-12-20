@@ -1,7 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { PassThrough } from 'node:stream';
 import { AUTHENTICATOR_BUNDLE, AutomationError } from './support.mjs';
 import { assistNumberMatch, observeNumberMatch, verifiedAuthenticatorLayout } from './authenticator.mjs';
+import { runRequest } from './run-request.mjs';
 
 // Synthetic selectors deliberately cannot match a real Authenticator screen.
 const layout = { bundle_id: AUTHENTICATOR_BUNDLE, evidence: 'synthetic unit fixture',
@@ -23,6 +25,7 @@ function fixture() {
       if (script === 'mobile: activeAppInfo') return { bundleId: state.activeBundle };
       assert.equal(script, 'mobile: launchApp');
       assert.equal(args.bundleId, AUTHENTICATOR_BUNDLE);
+      state.activeBundle = args.bundleId;
       state.mutations.push('open');
     },
     request: async (method, route, body) => {
@@ -32,7 +35,10 @@ function fixture() {
         assert.equal(body.using, '-ios predicate string');
         const predicate = body.value;
         let ids;
-        if (predicate.includes("type == 'XCUIElementTypeAlert'")) ids = Array(state.alerts).fill('alert');
+        if (predicate.includes("type == 'XCUIElementTypeAlert'")) {
+          ids = Array(state.alerts).fill('alert');
+          if (state.pendingControl && predicate.includes(state.pendingControl)) ids.push('pending');
+        }
         else if (predicate.includes('Synthetic number matching heading')) ids = Array(state.headings).fill('heading');
         else if (predicate.includes('test@example.com')) {
           const suffix = ', test@example.com';
@@ -338,4 +344,119 @@ test('ambiguous network failure after approval click is not retried', async () =
   state.clickFailure = true;
   await assert.rejects(run(), { code: 'transport_failed' });
   assert.equal(state.clicks, 1);
+});
+
+// Exercise the real protocol and screen logic together, with no device or server.
+const previous = 'org.example.PreviousApp';
+async function phoneAttempt({ initial = previous, appState = 3, finish = true, clickFailure = false,
+  afterSubmit, activate, query, snapshotFailure = false } = {}) {
+  const { state, session } = fixture();
+  state.activeBundle = initial;
+  state.clickFailure = clickFailure;
+  const input = new PassThrough();
+  const output = new PassThrough();
+  const messages = [];
+  const events = state.mutations;
+  const execute = session.execute;
+  session.execute = async (script, args, signal) => {
+    signal?.throwIfAborted();
+    if (script === 'mobile: activeAppInfo' && !events.length && snapshotFailure) throw new Error(previous);
+    if (script === 'mobile: queryAppState') {
+      events.push(['query', args]);
+      return query ? query(signal, state) : appState;
+    }
+    if (script === 'mobile: activateApp') {
+      events.push(['activate', args]);
+      return activate?.(state);
+    }
+    if (script === 'mobile: pressButton') {
+      events.push(['press', args]);
+      return;
+    }
+    return execute(script, args);
+  };
+  session.close = async () => { events.push('close'); };
+  output.on('data', line => {
+    const message = JSON.parse(line);
+    messages.push(message);
+    if (message.type === 'authorize') input.write(JSON.stringify({ permit: message.sequence }) + '\n');
+    if (message.type === 'submitted') {
+      events.push('submitted');
+      if (!finish) return input.end();
+      afterSubmit?.(state);
+      events.push('finish');
+      input.write('{"finish":true}\n');
+    }
+  });
+  const result = runRequest({ input, output, layout, sessionFactory: async () => session });
+  input.write(JSON.stringify({ ...request(), version: 1 }) + '\n');
+  const status = await result;
+  assert.ok(!JSON.stringify(messages).includes(previous));
+  assert.equal(state.clicks, 1);
+  if (clickFailure || !finish) {
+    assert.equal(status, 1);
+    assert.equal(messages.at(-1).code, clickFailure ? 'transport_failed' : 'parent_disconnected');
+  } else {
+    assert.equal(status, 0);
+    assert.deepEqual(messages.at(-1), { type: 'closed' });
+  }
+  return events;
+}
+
+const finished = ['open', 'write', 'submit', 'submitted', 'finish'];
+const queryPrevious = ['query', { bundleId: previous }];
+const activatePrevious = ['activate', { bundleId: previous }];
+const home = ['press', { name: 'home' }];
+
+test('only after desktop finish does the helper resume the original suspended or background app', async () => {
+  for (const appState of [2, 3]) {
+    assert.deepEqual(await phoneAttempt({ appState }), [...finished, queryPrevious, activatePrevious, 'close']);
+  }
+});
+
+test('Home replaces an absent, invalid, system, or no longer running previous app', async () => {
+  for (const initial of [null, '', 'not/an/app', 'com.apple.springboard', AUTHENTICATOR_BUNDLE,
+    'test.WebDriverAgentRunner', 'test.WebDriverAgentRunner.xctrunner']) {
+    assert.deepEqual(await phoneAttempt({ initial }), [...finished, home, 'close']);
+  }
+  for (const appState of [0, 1]) {
+    assert.deepEqual(await phoneAttempt({ appState }), [...finished, queryPrevious, home, 'close']);
+  }
+  assert.deepEqual(await phoneAttempt({ snapshotFailure: true }), [...finished, home, 'close']);
+  const missing = async () => { throw new Error(previous); };
+  assert.deepEqual(await phoneAttempt({ query: missing }), [...finished, queryPrevious, home, 'close']);
+});
+
+test('leave a manual switch, lock, or outstanding confirmation alone', async () => {
+  for (const change of [{ activeBundle: 'org.example.Other' }, { activeBundle: 'com.apple.springboard' },
+    { locked: true }, { locked: null }, { alerts: 1 }, { pendingControl: 'syntheticSubmit' },
+    { pendingControl: 'syntheticNumberInput' }]) {
+    const afterSubmit = state => Object.assign(state, change);
+    assert.deepEqual(await phoneAttempt({ afterSubmit }), [...finished, 'close']);
+    assert.deepEqual(await phoneAttempt({ initial: null, afterSubmit }), [...finished, 'close']);
+  }
+  const query = (_signal, state) => { state.activeBundle = 'org.example.Other'; return 3; };
+  assert.deepEqual(await phoneAttempt({ query }), [...finished, queryPrevious, 'close']);
+});
+
+test('failed activation falls back to Home only while Authenticator is still foreground', async () => {
+  for (const activeBundle of [AUTHENTICATOR_BUNDLE, previous, 'org.example.Other']) {
+    const activate = state => { state.activeBundle = activeBundle; throw new Error(previous); };
+    const fallback = activeBundle === AUTHENTICATOR_BUNDLE ? [home] : [];
+    assert.deepEqual(await phoneAttempt({ activate }), [...finished, queryPrevious, activatePrevious, ...fallback, 'close']);
+  }
+});
+
+test('an ambiguous click or disconnect before finish never navigates', async () => {
+  assert.deepEqual(await phoneAttempt({ clickFailure: true }), ['open', 'write', 'submit', 'close']);
+  assert.deepEqual(await phoneAttempt({ finish: false }), ['open', 'write', 'submit', 'submitted', 'close']);
+});
+
+test('the return deadline interrupts a stalled query without failing submission or delaying cleanup', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const query = signal => new Promise((_resolve, reject) => {
+    signal.addEventListener('abort', () => reject(new Error(previous)), { once: true });
+    t.mock.timers.tick(4000);
+  });
+  assert.deepEqual(await phoneAttempt({ query }), [...finished, queryPrevious, 'close']);
 });
