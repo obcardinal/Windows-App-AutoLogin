@@ -4,7 +4,7 @@ import net from 'node:net';
 import { setTimeout as delay } from 'node:timers/promises';
 import {
   AutomationError, acquireSessionLock, cleanEnvironment,
-  deviceLockState, listPhysicalDevices, probePhysicalDevice, readConfig, runtimeReady,
+  deviceLockState, listPhysicalDevices, listedWifiReady, probePhysicalDevice, readConfig, runtimeReady,
 } from './support.mjs';
 import { startNativeWda, stopOwnedProcessGroup, tunnelEndpoint } from './wda.mjs';
 
@@ -110,6 +110,41 @@ async function requestJson(base, method, route, body, signal, timeoutMs = 15000)
   }
 }
 
+async function listedPhone(udid, signal) {
+  const matches = (await listPhysicalDevices({ signal })).filter(device => device.udid === udid);
+  signal.throwIfAborted();
+  return matches.length === 1 && matches[0].paired ? matches[0] : null;
+}
+
+async function checkPhoneConnection(udid, signal, refresh) {
+  let candidate = await listedPhone(udid, signal);
+  if (!refresh && listedWifiReady(candidate, udid)) {
+    // The list alone may be stale. Confirm the selected phone is reachable
+    // and that the live lock query didn't wake a different tunnel.
+    const locked = await deviceLockState(udid, { signal, identifier: candidate.identifier, requireIdentifier: true });
+    signal.throwIfAborted();
+    if (locked !== false) return { device: candidate, locked };
+    try {
+      const current = await listedPhone(udid, signal);
+      if (listedWifiReady(current, udid) && current.identifier === candidate.identifier
+          && current.tunnelAddress === candidate.tunnelAddress && current.osVersion === candidate.osVersion) {
+        return { device: current, locked };
+      }
+      candidate = current;
+    } catch (error) {
+      // If the optional second listing fails, query the exact paired phone.
+      signal.throwIfAborted();
+      if (error.code !== 'device_discovery_failed') throw error;
+    }
+  }
+  if (!candidate) return {};
+  const device = await probePhysicalDevice(candidate, { signal });
+  if (!device?.connected || !device.paired || device.udid !== udid) return {};
+  if (!device.developerMode) throw new AutomationError('developer_mode_required', 'Enable Developer Mode on your iPhone.');
+  const locked = await deviceLockState(udid, { signal, identifier: device.identifier });
+  return { device, locked };
+}
+
 /** Owns one ephemeral local server and device session. Never unlocks a phone. */
 export async function createIphoneSession({ signal, timeoutMs = 150000, onStatus = () => {} } = {}) {
   if (!Number.isSafeInteger(timeoutMs) || timeoutMs < 1000 || timeoutMs > 180000) {
@@ -150,18 +185,15 @@ export async function createIphoneSession({ signal, timeoutMs = 150000, onStatus
     releaseLock = await acquireSessionLock();
     activeSignal.throwIfAborted();
     let selectedDevice;
+    let refresh = false;
     for (;;) {
       const pollStarted = performance.now();
-      const devices = await listPhysicalDevices({ signal: activeSignal });
-      const candidate = devices.find(item => item.udid === config.device_udid);
-      const device = await probePhysicalDevice(candidate, { signal: activeSignal });
-      if (!device?.connected || !device.paired) status('waiting_for_device');
-      else if (!device.developerMode) throw new AutomationError('developer_mode_required', 'Enable Developer Mode on your iPhone.');
-      else {
-        const locked = await deviceLockState(config.device_udid, { signal: activeSignal });
-        if (locked === false) { selectedDevice = device; break; }
-        status(locked === true ? 'waiting_for_unlock' : 'lock_state_unavailable');
-      }
+      const { device, locked } = await checkPhoneConnection(config.device_udid, activeSignal, refresh);
+      if (device && locked === false) { selectedDevice = device; break; }
+      // An unknown lock response needs a full refresh on the next poll.
+      refresh = Boolean(device) && locked == null;
+      if (!device) status('waiting_for_device');
+      else status(locked === true ? 'waiting_for_unlock' : 'lock_state_unavailable');
       // A Wi-Fi probe can itself take longer than the retry interval.
       // Keep one probe in flight and check cancellation even if no sleep is due.
       activeSignal.throwIfAborted();

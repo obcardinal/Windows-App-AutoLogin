@@ -174,7 +174,15 @@ When **Enter** starts a new desktop connection for an enabled account with
 over Wi-Fi while Windows App opens the desktop. Bringing an existing desktop
 to the front skips this step. AutoLogin can also wake the connection when it
 fills the password. Both paths share a single in-flight Wi-Fi check. The
-sign-in request verifies the device, Wi-Fi transport and lock state again.
+background check skips the full device query when the selected iPhone already
+has an active Wi-Fi tunnel.
+
+At sign-in the helper reads the current device list and checks the selected
+iPhone’s lock state directly. It skips `devicectl device info details` only if
+the lock response identifies the same phone and a second listing confirms
+the Wi-Fi tunnel and iOS version are unchanged. A dormant tunnel, incomplete
+device information or a changed address triggers the full query. An unknown
+lock state requires a fresh check before the session can start.
 
 The Xcode app can stay open for other projects. Each real sign-in starts a
 private Appium server and a fresh XCTest session on the selected iPhone. Both

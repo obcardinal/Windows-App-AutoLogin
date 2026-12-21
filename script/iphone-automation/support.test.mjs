@@ -48,6 +48,26 @@ test('unknown or failed lock responses never authorize an unlocked session', () 
   assert.equal(parseLockState({ result: { passcodeRequired: false, unlockedSinceBoot: false } }), null);
 });
 
+test('the shortcut requires a live lock response for the matching CoreDevice identifier', async t => {
+  let result = { isLocked: false, deviceIdentifier: 'core-device-id' };
+  t.mock.module('node:child_process', { namedExports: { execFile(file, args, options, callback) {
+    assert.equal(file, '/usr/bin/xcrun');
+    assert.deepEqual(args.slice(0, 6), ['devicectl', 'device', 'info', 'lockState', '--device', udid]);
+    callback(null, JSON.stringify({ result }));
+  } } });
+  const { deviceLockState } = await import('./support.mjs?live-check');
+  const check = requireIdentifier => deviceLockState(udid, { identifier: 'core-device-id', requireIdentifier });
+  assert.equal(await check(true), false);
+  result.isLocked = true;
+  assert.equal(await check(true), true);
+  result = { isLocked: false, deviceIdentifier: 'other-phone' };
+  assert.equal(await check(true), null);
+  assert.equal(await check(false), null);
+  result = { isLocked: false };
+  assert.equal(await check(true), null);
+  assert.equal(await check(false), false);
+});
+
 test('Wi-Fi preparation reads only the selected paired phone, skips active sessions, and retains no device state', async t => {
   const phone = device('physical', false);
   let devices = [phone];
@@ -83,6 +103,14 @@ test('Wi-Fi preparation reads only the selected paired phone, skips active sessi
   sessionActive = false;
   assert.equal(await warm(), undefined);
   assert.equal(details, 1);
+  phone.connectionProperties.tunnelState = 'connected';
+  phone.connectionProperties.tunnelIPAddress = 'fd00::1';
+  phone.deviceProperties.osVersionNumber = '27.2';
+  await warm();
+  assert.equal(details, 1);
+  delete phone.connectionProperties.tunnelIPAddress;
+  await warm();
+  assert.equal(details, 2);
 });
 
 test('private configuration cannot redirect Appium outside its pinned runtime', () => {

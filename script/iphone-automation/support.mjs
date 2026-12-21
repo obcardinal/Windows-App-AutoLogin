@@ -1,6 +1,7 @@
 import { execFile } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import fs from 'node:fs/promises';
+import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 
@@ -150,6 +151,17 @@ export function deviceFromDetails(document, expectedUdid) {
   return device?.udid === expectedUdid && device.paired && device.connected ? device : null;
 }
 
+export function hasWifiTunnel(device, expectedUdid) {
+  return validUdid(expectedUdid) && device?.udid === expectedUdid && device.paired === true && device.connected === true
+    && device.transport === 'localNetwork' && net.isIP(device.tunnelAddress) === 6
+    && typeof device.osVersion === 'string' && /^\d+\.\d+(?:\.\d+)?$/.test(device.osVersion);
+}
+
+export function listedWifiReady(device, expectedUdid) {
+  return hasWifiTunnel(device, expectedUdid) && device.developerMode === true
+    && typeof device.identifier === 'string' && device.identifier.length > 0;
+}
+
 export async function probePhysicalDevice(device, { signal } = {}) {
   if (!device?.paired || !validUdid(device.udid)) return null;
   try {
@@ -172,7 +184,7 @@ export async function warmSelectedWifi(udid, signal) {
     if (!validUdid(udid)) return;
     const devices = await listPhysicalDevices({ signal });
     const selected = pairedDeviceCandidate(devices, udid);
-    if (selected.transport !== 'localNetwork') return;
+    if (selected.transport !== 'localNetwork' || listedWifiReady(selected, udid)) return;
     try { await fs.lstat(paths().lock); return; }
     catch (error) { if (error.code !== 'ENOENT') return; }
     signal.throwIfAborted();
@@ -195,10 +207,16 @@ export function parseLockState(document) {
   return null;
 }
 
-export async function deviceLockState(udid, { signal } = {}) {
+export async function deviceLockState(udid, { signal, identifier, requireIdentifier = false } = {}) {
   try {
     const data = await runQuiet('/usr/bin/xcrun', ['devicectl', 'device', 'info', 'lockState', '--device', udid, '--timeout', '5', '--json-output', '-'], { signal, timeout: 7000 });
-    return parseLockState(JSON.parse(data));
+    const document = JSON.parse(data);
+    const reported = document?.result?.deviceIdentifier;
+    // The list shortcut needs an identity match. Older lock responses without
+    // an ID remain usable after a full probe of the selected device.
+    if (requireIdentifier && (!identifier || !reported)) return null;
+    if (identifier && reported != null && reported !== identifier) return null;
+    return parseLockState(document);
   } catch (error) {
     if (signal?.aborted) throw error;
     return null;

@@ -5,14 +5,12 @@ import net from 'node:net';
 import path from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import {
-  AutomationError, cleanEnvironment, deviceLockState, ensurePrivateDirectory, paths, runQuiet,
+  AutomationError, cleanEnvironment, deviceLockState, ensurePrivateDirectory, hasWifiTunnel, paths, runQuiet,
   validRunnerBundle, writePrivateJson,
 } from './support.mjs';
 
 export function tunnelEndpoint(device, expectedUdid) {
-  if (device?.udid !== expectedUdid || !device.paired || !device.connected
-      || device.transport !== 'localNetwork' || net.isIP(device.tunnelAddress) !== 6
-      || !/^\d+\.\d+(?:\.\d+)?$/.test(device.osVersion ?? '')) {
+  if (!hasWifiTunnel(device, expectedUdid)) {
     throw new AutomationError('wifi_device_required', 'Connect the selected trusted iPhone over Wi-Fi.');
   }
   return `http://[${device.tunnelAddress}]:8100`;
