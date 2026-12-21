@@ -163,6 +163,12 @@ The signed product stays on disk across app restarts. A failed preparation can
 retry after a password write. Turning off the last eligible account or quitting
 AutoLogin cancels an in-progress build.
 
+On the first launch, Xcode installs the signed WebDriverAgent runner on the
+iPhone. Later launches reuse that installation when the Mac verifies the local
+signature and provisioning profile and finds the same copy on the selected
+phone. Deleting the runner, replacing it from another Mac, or changing the
+signed build triggers a normal installation on the next launch.
+
 When **Enter** starts a new desktop connection for an enabled account with
 **Use iPhone** turned on, AutoLogin starts connecting to the selected iPhone
 over Wi-Fi while Windows App opens the desktop. Bringing an existing desktop
@@ -263,6 +269,17 @@ its dedicated test runner before another attempt.
 Once the bridge has checked the selected iPhone, its lock state, and the Wi-Fi
 tunnel, it starts the local Appium server while Xcode launches the signed XCTest
 runner. The bridge waits for both to be ready before creating a session.
+
+Once the newly installed runner has responded and the helper has verified its
+shutdown, the Mac saves a private `wda-installation.json` file. It holds a
+single digest of the device ID, signing team, bundle ID, local code signature
+hash and installation path on the phone.
+An exact match enables Xcode’s `UseDestinationArtifacts` mode. If Xcode exits
+with an error before the runner is ready, the helper can retry once with a
+normal installation after it verifies shutdown and rechecks that the phone is
+unlocked. Both launches share the same 45-second readiness deadline. This
+retry happens before Appium creates a session.
+
 `wda.mjs` uses Apple's existing trusted CoreDevice Wi-Fi tunnel.
 Its WDA listener binds only to that tunnel's IPv6
 address, not all Wi-Fi interfaces. Appium attaches to that exact endpoint using

@@ -4,7 +4,10 @@ import fs from 'node:fs/promises';
 import net from 'node:net';
 import path from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
-import { AutomationError, cleanEnvironment, ensurePrivateDirectory, paths, runQuiet, validRunnerBundle } from './support.mjs';
+import {
+  AutomationError, cleanEnvironment, deviceLockState, ensurePrivateDirectory, paths, runQuiet,
+  validRunnerBundle, writePrivateJson,
+} from './support.mjs';
 
 export function tunnelEndpoint(device, expectedUdid) {
   if (device?.udid !== expectedUdid || !device.paired || !device.connected
@@ -27,6 +30,27 @@ export function configureTestRun(document, tunnelAddress) {
   result.WebDriverAgentRunner.SystemAttachmentLifetime = 'keepNever';
   result.WebDriverAgentRunner.UserAttachmentLifetime = 'keepNever';
   return result;
+}
+
+function destinationTestRun(document, bundleId) {
+  const runner = document.WebDriverAgentRunner;
+  if (runner.BlueprintName !== 'WebDriverAgentRunner' || runner.IsUITestBundle !== true
+      || runner.IsXCTRunnerHostedTestBundle !== true || runner.UseUITargetAppProvidedByTests !== true
+      || runner.TestHostBundleIdentifier !== `${bundleId}.xctrunner`
+      || runner.TestHostPath !== '__TESTROOT__/Debug-iphoneos/WebDriverAgentRunner-Runner.app'
+      || runner.TestBundlePath !== '__TESTHOST__/PlugIns/WebDriverAgentRunner.xctest'
+      || runner.UITargetAppPath || runner.UITargetAppBundleIdentifier
+      || Object.keys(document).some(key => !['WebDriverAgentRunner', '__xctestrun_metadata__'].includes(key))) return null;
+
+  // Xcode requires a UI target ID even for a self-hosted runner that supplies
+  // its own targets. Only the runner itself belongs in this launch manifest.
+  const target = { ...runner, UseDestinationArtifacts: true,
+    TestBundleDestinationRelativePath: runner.TestBundlePath,
+    UITargetAppBundleIdentifier: runner.TestHostBundleIdentifier };
+  delete target.TestHostPath;
+  delete target.TestBundlePath;
+  delete target.DependentProductPaths;
+  return { ...document, WebDriverAgentRunner: target };
 }
 
 export function dedicatedRunnerExecutable(document, bundleId) {
@@ -57,6 +81,34 @@ async function deviceDocument(config, command, signal) {
   return JSON.parse(data);
 }
 
+async function phoneRunnerExecutable(config, signal) {
+  const apps = await deviceDocument(config, ['info', 'apps', '--bundle-id', `${config.wda_bundle_id}.xctrunner`], signal);
+  return dedicatedRunnerExecutable(apps, config.wda_bundle_id);
+}
+
+// WDA's version strings can stay at 1.0 (1) across builds. Bind the verified
+// local signature to the installation container observed on this exact phone.
+function installationDigest(config, cdHash, executable) {
+  return createHash('sha256').update(JSON.stringify([
+    config.device_udid, config.development_team, config.wda_bundle_id, cdHash, executable,
+  ])).digest('hex');
+}
+
+async function installedRunner(config, receipt, signal) {
+  try {
+    const stat = await fs.lstat(receipt);
+    if (!stat.isFile() || stat.uid !== process.getuid() || (stat.mode & 0o077) !== 0 || stat.size > 256) return null;
+    const digest = JSON.parse(await fs.readFile(receipt, 'utf8'));
+    if (typeof digest !== 'string' || !/^[a-f0-9]{64}$/.test(digest)) return null;
+    const executable = await phoneRunnerExecutable(config, AbortSignal.any([signal, AbortSignal.timeout(1500)]));
+    return executable ? { digest, executable } : null;
+  } catch {
+    // Let the parallel build finish its own cleanup before the caller handles
+    // cancellation. A missing receipt or slow query only disables reuse.
+    return null;
+  }
+}
+
 async function runnerIsListening(url, signal) {
   try {
     const response = await fetch(`${url}/status`, { redirect: 'error', signal: AbortSignal.any([signal, AbortSignal.timeout(1500)]) });
@@ -70,8 +122,7 @@ async function stopPhoneRunner(config, url) {
     // XCTest's host process can exit while its device-side runner stays alive.
     // Resolve our exact signed bundle to its executable before selecting a PID;
     // a generic WebDriverAgent name never authorizes terminating another app.
-    const apps = await deviceDocument(config, ['info', 'apps', '--search', config.wda_bundle_id], signal);
-    const executable = dedicatedRunnerExecutable(apps, config.wda_bundle_id);
+    const executable = await phoneRunnerExecutable(config, signal);
     if (executable) {
       const processes = await deviceDocument(config, ['info', 'processes', '--search', 'WebDriverAgent'], signal);
       for (const pid of dedicatedRunnerPids(processes, executable)) {
@@ -81,6 +132,7 @@ async function stopPhoneRunner(config, url) {
       if (dedicatedRunnerPids(remaining, executable).length !== 0) throw new Error('runner_still_running');
     }
     if (await runnerIsListening(url, signal)) throw new Error('listener_still_running');
+    return executable;
   } catch {
     throw new AutomationError('wda_cleanup_unverified', 'Reconnect the selected iPhone to finish stopping its test runner.');
   }
@@ -218,8 +270,8 @@ export async function prepareHostRunner(config, signal) {
 
 // A generic build may choose a development profile for different devices.
 // Check the local signed product during a request before handing it to XCTest.
-async function hostProfileSupports(root, products, config, signal) {
-  const runner = path.join(products, 'Debug-iphoneos', 'WebDriverAgentRunner-Runner.app');
+async function verifiedTestRun(root, files, config, signal) {
+  const runner = path.join(path.dirname(files.original), 'Debug-iphoneos', 'WebDriverAgentRunner-Runner.app');
   const profile = path.join(runner, 'embedded.mobileprovision');
   const directory = await fs.mkdtemp(path.join(root, 'wda-profile-'));
   try {
@@ -240,16 +292,20 @@ async function hostProfileSupports(root, products, config, signal) {
     const signedFields = signature.split('\n');
     const signedTeam = signedFields.filter(line => line.startsWith('TeamIdentifier='));
     const signedBundle = signedFields.filter(line => line.startsWith('Identifier='));
-    return Date.parse(expiration.trim()) > Date.now() && Array.isArray(listed)
+    const valid = Date.parse(expiration.trim()) > Date.now() && Array.isArray(listed)
       && listed.some(value => typeof value === 'string' && value.toLowerCase() === config.device_udid.toLowerCase())
       && Array.isArray(teamIdentifiers) && teamIdentifiers.length === 1 && teamIdentifiers[0] === config.development_team
       && signedTeam.length === 1 && signedTeam[0] === `TeamIdentifier=${config.development_team}`
       && signedBundle.length === 1 && signedBundle[0] === `Identifier=${config.wda_bundle_id}.xctrunner`
       && Array.isArray(appPrefixes) && appPrefixes.some(prefix => typeof prefix === 'string'
         && /^[A-Z0-9]{10}$/.test(prefix) && profileApplicationMatches(application.trim(), `${prefix}.${config.wda_bundle_id}.xctrunner`));
+    if (!valid) return null;
+    const hashes = signedFields.filter(line => line.startsWith('CDHash='));
+    const cdHash = hashes.length === 1 && /^CDHash=[a-f0-9]{40}$/i.test(hashes[0]) ? hashes[0].slice(7) : null;
+    return { ...files, cdHash };
   } catch {
     signal.throwIfAborted();
-    return false;
+    return null;
   } finally {
     await fs.rm(directory, { recursive: true, force: true });
   }
@@ -264,11 +320,14 @@ export function profileApplicationMatches(pattern, application) {
 }
 
 async function preparedTestRun(config, signal, onStatus) {
-  const { root, upstream, source, derived, hostProducts, existing, hosted } = await runnerPaths(config, signal);
-  if (existing && await hostProfileSupports(root, path.dirname(existing.original), config, signal)) return existing;
-  if (hosted && await hostProfileSupports(root, hostProducts, config, signal)) return hosted;
+  const { root, upstream, source, derived, existing, hosted } = await runnerPaths(config, signal);
+  const cached = existing ?? hosted;
+  const verified = cached && await verifiedTestRun(root, cached, config, signal);
+  if (verified) return verified;
   onStatus('preparing_iphone_runner');
-  return buildTestRun(config, upstream, source, derived, signal, false);
+  const built = await buildTestRun(config, upstream, source, derived, signal, false);
+  const signed = await verifiedTestRun(root, built, config, signal);
+  return { ...built, cdHash: signed?.cdHash, rebuilt: true };
 }
 
 /** Explicit setup may register the selected device with the user's Apple team. */
@@ -300,10 +359,13 @@ function watchRunnerOutput(stream, hint) {
   };
 }
 
+function runnerConnectionFailed() {
+  return new AutomationError('wda_connection_failed', 'Unlock the iPhone and enable UI Automation in Developer settings.');
+}
+
 // Poll twice a second, plus one early probe on the listener announcement.
 // Time spent waiting for a response counts toward the interval. Requests never overlap.
-export async function waitForRunnerReady(url, child, signal) {
-  const deadline = performance.now() + 45000;
+export async function waitForRunnerReady(url, child, signal, deadline = performance.now() + 45000) {
   const hint = new AbortController();
   const wakeSignal = AbortSignal.any([signal, hint.signal]);
   const stopWatching = [child.stdout, child.stderr].map(stream => watchRunnerOutput(stream, hint));
@@ -313,7 +375,7 @@ export async function waitForRunnerReady(url, child, signal) {
   const check = () => {
     signal.throwIfAborted();
     if (spawnFailed || child.exitCode !== null || child.signalCode !== null || performance.now() >= deadline) {
-      throw new AutomationError('wda_connection_failed', 'Unlock the iPhone and enable UI Automation in Developer settings.');
+      throw runnerConnectionFailed();
     }
   };
   child.once('error', onError);
@@ -349,36 +411,70 @@ export async function waitForRunnerReady(url, child, signal) {
 /** Launch XCTest using Apple's paired Wi-Fi transport; Appium attaches afterward. */
 export async function startNativeWda(config, device, { signal, onStatus = () => {} }) {
   const url = tunnelEndpoint(device, config.device_udid);
-  let child;
-  let resultsDirectory;
-  let closePromise;
-  const close = () => closePromise ??= Promise.resolve().then(async () => {
-    try {
-      await stopOwnedProcessGroup(child);
-      if (child?.pid) await stopPhoneRunner(config, url);
-    } finally {
-      if (resultsDirectory) await fs.rm(resultsDirectory, { recursive: true, force: true }).catch(() => {});
-    }
-  });
-  try {
-    const files = await preparedTestRun(config, signal, onStatus);
-    signal.throwIfAborted();
-    const document = JSON.parse(await runQuiet('/usr/bin/plutil', ['-convert', 'json', '-o', '-', files.original], { signal }));
-    await fs.writeFile(files.privateFile, JSON.stringify(configureTestRun(document, device.tunnelAddress)), { mode: 0o600 });
-    await runQuiet('/usr/bin/plutil', ['-convert', 'xml1', files.privateFile], { signal });
-    resultsDirectory = await fs.mkdtemp(path.join(paths().root, 'session-results-'));
-    await fs.chmod(resultsDirectory, 0o700);
-    signal.throwIfAborted();
-    onStatus('starting_iphone_runner');
-    child = spawn('/usr/bin/xcodebuild', ['test-without-building', '-xctestrun', files.privateFile,
-      '-destination', `id=${config.device_udid}`, '-destination-timeout', '20', '-allowProvisioningUpdates',
-      '-resultBundlePath', path.join(resultsDirectory, 'results.xcresult')], {
-      env: cleanEnvironment(), detached: true, stdio: ['ignore', 'pipe', 'pipe'],
+  const receipt = path.join(path.dirname(config.runtime_dir), 'wda-installation.json');
+  const [files, installed] = await Promise.all([
+    preparedTestRun(config, signal, onStatus),
+    installedRunner(config, receipt, signal),
+  ]);
+  signal.throwIfAborted();
+  const document = JSON.parse(await runQuiet('/usr/bin/plutil', ['-convert', 'json', '-o', '-', files.original], { signal }));
+  const normal = configureTestRun(document, device.tunnelAddress);
+  const destination = files.cdHash && destinationTestRun(normal, config.wda_bundle_id);
+  const reuse = destination && !files.rebuilt && installed
+    && installed.digest === installationDigest(config, files.cdHash, installed.executable);
+  const forgetInstallation = () => fs.rm(receipt, { force: true }).catch(() => {});
+  if (!reuse) await forgetInstallation();
+
+  // The two possible launches share a readiness deadline. Each owns its own
+  // process group, close promise and results, even if Xcode exits immediately.
+  const deadline = performance.now() + 45000;
+  for (const manifest of reuse ? [destination, normal] : [normal]) {
+    const installing = manifest === normal;
+    let child;
+    let ready = false;
+    let resultsDirectory;
+    let closePromise;
+    const close = () => closePromise ??= Promise.resolve().then(async () => {
+      try {
+        await stopOwnedProcessGroup(child);
+        if (!child?.pid) return;
+        const executable = await stopPhoneRunner(config, url);
+        if (installing && ready && destination && executable) {
+          const digest = installationDigest(config, files.cdHash, executable);
+          await writePrivateJson(receipt, digest).catch(() => {});
+        }
+      } finally {
+        if (resultsDirectory) await fs.rm(resultsDirectory, { recursive: true, force: true }).catch(() => {});
+      }
     });
-    await waitForRunnerReady(url, child, signal);
-    return { url, platformVersion: device.osVersion, close };
-  } catch (error) {
-    await close();
-    throw error;
+    try {
+      signal.throwIfAborted();
+      await fs.writeFile(files.privateFile, JSON.stringify(manifest), { mode: 0o600 });
+      await runQuiet('/usr/bin/plutil', ['-convert', 'xml1', files.privateFile], { signal });
+      resultsDirectory = await fs.mkdtemp(path.join(paths().root, 'session-results-'));
+      await fs.chmod(resultsDirectory, 0o700);
+      signal.throwIfAborted();
+      if (performance.now() >= deadline) throw runnerConnectionFailed();
+      onStatus('starting_iphone_runner');
+      signal.throwIfAborted();
+      child = spawn('/usr/bin/xcodebuild', ['test-without-building', '-xctestrun', files.privateFile,
+        '-destination', `id=${config.device_udid}`, '-destination-timeout', '20',
+        ...(installing ? ['-allowProvisioningUpdates'] : []),
+        '-resultBundlePath', path.join(resultsDirectory, 'results.xcresult')], {
+        env: cleanEnvironment(), detached: true, stdio: ['ignore', 'pipe', 'pipe'],
+      });
+      await waitForRunnerReady(url, child, signal, deadline);
+      ready = true;
+      return { url, platformVersion: device.osVersion, close };
+    } catch (error) {
+      await close();
+      signal.throwIfAborted();
+      if (installing || error.code !== 'wda_connection_failed') throw error;
+      // A timeout invalidates the receipt for next time. Only an early Xcode
+      // rejection can retry now, after verified cleanup and a fresh lock check.
+      await forgetInstallation();
+      if (!(child?.exitCode > 0) || performance.now() >= deadline) throw error;
+      if (await deviceLockState(config.device_udid, { signal }) !== false || performance.now() >= deadline) throw error;
+    }
   }
 }

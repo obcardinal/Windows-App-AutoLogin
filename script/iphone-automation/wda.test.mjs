@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { EventEmitter } from 'node:events';
+import { readFileSync } from 'node:fs';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
@@ -191,28 +192,42 @@ async function buildFixture(t) {
   await fs.mkdir(path.join(upstream, 'WebDriverAgent.xcodeproj'), { recursive: true });
   await fs.writeFile(path.join(upstream, 'package.json'), '{"version":"1.2.3"}');
   await fs.writeFile(path.join(upstream, 'WebDriverAgent.xcodeproj/project.pbxproj'), 'com.facebook.WebDriverAgentRunner');
-  const fixture = { builds: [], readManifests: [], profileDevices: [udid], profileExpiry: '2099-01-01T00:00:00Z', build: async (_args, products) => {
-    await writeProducts(products);
-    return 0;
-  } };
+  const fixture = {
+    builds: [], readManifests: [], cdhash: 'a'.repeat(40),
+    profileDevices: [udid], profileExpiry: '2099-01-01T00:00:00Z',
+    build: async (_args, products) => { await writeProducts(products); return 0; },
+  };
   t.mock.module('node:child_process', { namedExports: { spawn(file, args, options) {
     assert.equal(file, '/usr/bin/xcodebuild');
     assert.equal(options.detached, !args.includes('generic/platform=iOS'));
-    assert.equal(args.at(-1), 'build-for-testing');
     const child = new EventEmitter();
     Object.assign(child, { pid: 99999998, exitCode: null, signalCode: null,
       kill: signal => { fixture.onChildSignal?.(signal); return true; } });
+    if (args[0] === 'test-without-building') {
+      fixture.launch(args, child);
+      return child;
+    }
+    assert.equal(args.at(-1), 'build-for-testing');
     fixture.builds.push(args);
     const products = path.join(args[args.indexOf('-derivedDataPath') + 1], 'Build/Products');
     Promise.resolve().then(() => fixture.build(args, products)).then(
       code => { child.exitCode = code; child.emit('exit', code, null); }, cause => child.emit('error', cause));
     return child;
   } } });
-  t.mock.method(process, 'kill', (_pid, _signal) => { throw Object.assign(new Error(), { code: 'ESRCH' }); });
-  // Stop foreground requests at their first plist read, before XCTest or device access.
-  t.mock.module('./support.mjs', { namedExports: { ...support, runQuiet: async (file, args) => {
+  t.mock.method(process, 'kill', (pid, signal) => {
+    if (fixture.running && pid === -fixture.running.pid) {
+      if (signal === 'SIGTERM') fixture.running = null;
+      return true;
+    }
+    throw Object.assign(new Error(), { code: 'ESRCH' });
+  });
+  const runQuiet = async (file, args) => {
+    if (file === '/usr/bin/xcrun') return fixture.deviceCommand(args);
     if (file === '/usr/bin/security') { assert.deepEqual(args.slice(0, 3), ['cms', '-D', '-i']); return ''; }
-    if (file === '/usr/bin/codesign') return `Identifier=${config.wda_bundle_id}.xctrunner\nTeamIdentifier=${config.development_team}\n`;
+    if (file === '/usr/bin/codesign') {
+      const signature = `Identifier=${config.wda_bundle_id}.xctrunner\nTeamIdentifier=${config.development_team}\n`;
+      return fixture.cdhash ? `${signature}CDHash=${fixture.cdhash}\n` : signature;
+    }
     assert.equal(file, '/usr/bin/plutil');
     if (args[0] === '-extract') {
       if (args[1] === 'ProvisionedDevices') return JSON.stringify(fixture.profileDevices);
@@ -221,14 +236,218 @@ async function buildFixture(t) {
       if (args[1] === 'Entitlements.application-identifier') return fixture.profileBundle ?? `${config.development_team}.${config.wda_bundle_id}.xctrunner`;
       return fixture.profileExpiry;
     }
+    if (args[1] === 'xml1') return '';
     fixture.readManifests.push(args.at(-1));
+    if (fixture.manifest) return JSON.stringify(fixture.manifest);
     throw new Error('fixture plist');
-  } } });
+  };
+  t.mock.module('./support.mjs', { namedExports: {
+    ...support, paths: () => ({ root }), deviceLockState: id => fixture.lockState(id), runQuiet,
+  } });
   const api = await import(`./wda.mjs?fixture=${path.basename(root)}`);
   const signing = createHash('sha256').update(`${config.development_team}\n${config.wda_bundle_id}`).digest('hex').slice(0, 16);
   const host = path.join(root, `wda-host-products-1.2.3-${signing}`);
   const existing = path.join(root, `wda-derived-data-1.2.3-${signing}/Build/Products`);
   return Object.assign(fixture, { ...api, config, host, existing, root });
+}
+
+// Model XCTest and CoreDevice in the temporary product tree. No child process,
+// phone, HTTP endpoint or real helper directory is used by these launches.
+async function launchFixture(t, { existing = true } = {}) {
+  const f = await buildFixture(t);
+  if (existing) await writeProducts(f.existing);
+  const bundleIdentifier = `${f.config.wda_bundle_id}.xctrunner`;
+  f.manifest = { WebDriverAgentRunner: {
+    BlueprintName: 'WebDriverAgentRunner', IsUITestBundle: true, IsXCTRunnerHostedTestBundle: true,
+    UseUITargetAppProvidedByTests: true, TestHostBundleIdentifier: bundleIdentifier,
+    TestHostPath: '__TESTROOT__/Debug-iphoneos/WebDriverAgentRunner-Runner.app',
+    TestBundlePath: '__TESTHOST__/PlugIns/WebDriverAgentRunner.xctest',
+    DependentProductPaths: ['__TESTROOT__/Debug-iphoneos/WebDriverAgentRunner-Runner.app'],
+    EnvironmentVariables: {}, TestingEnvironmentVariables: { KEEP: 'unchanged' },
+  } };
+  f.app = { bundleIdentifier, builtByDeveloper: true, version: '1.0', bundleVersion: '1',
+    url: 'file:///private/var/containers/Bundle/Application/ABC-123/WebDriverAgentRunner-Runner.app/' };
+  f.events = [];
+  f.launches = [];
+  f.launch = (args, child) => {
+    const file = args[args.indexOf('-xctestrun') + 1];
+    const runner = JSON.parse(readFileSync(file, 'utf8')).WebDriverAgentRunner;
+    const reuse = runner.UseDestinationArtifacts === true;
+    assert.equal(args.includes('-allowProvisioningUpdates'), !reuse);
+    f.events.push(reuse ? 'reuse' : 'install');
+    f.launches.push({ reuse, runner, results: args[args.indexOf('-resultBundlePath') + 1] });
+    f.running = child;
+    f.onLaunch?.(child, reuse);
+  };
+  f.deviceCommand = args => {
+    assert.deepEqual(args.slice(0, 3), ['devicectl', 'device', 'info']);
+    assert.equal(args[args.indexOf('--device') + 1], f.config.device_udid);
+    if (args[3] === 'apps') {
+      assert.equal(args[args.indexOf('--bundle-id') + 1], bundleIdentifier);
+      if (f.queryFails) throw new Error('device unavailable');
+      return JSON.stringify({ result: { apps: f.app ? [f.app] : [] } });
+    }
+    assert.equal(args[3], 'processes');
+    return JSON.stringify({ result: { runningProcesses: [] } });
+  };
+  f.lockState = id => {
+    assert.equal(id, f.config.device_udid);
+    f.events.push('lock');
+    return f.locked;
+  };
+  f.locked = false;
+  t.mock.method(globalThis, 'fetch', async () => {
+    if (f.running) return Response.json({ value: { ready: true } });
+    f.events.push('check listener');
+    return new Response(null, { status: f.stillListening ? 200 : 503 });
+  });
+  f.device = { ...device };
+  f.start = (signal = new AbortController().signal) =>
+    f.startNativeWda(f.config, { ...f.device, udid: f.config.device_udid }, { signal });
+  f.run = async () => (await f.start()).close();
+  return f;
+}
+
+test('a successful install and shutdown enable destination-only XCTest on the same phone', async t => {
+  const f = await launchFixture(t);
+  const receipt = path.join(f.root, 'wda-installation.json');
+  const session = await f.start();
+  await assert.rejects(fs.stat(receipt), { code: 'ENOENT' });
+  await session.close();
+  assert.equal((await fs.stat(receipt)).mode & 0o777, 0o600);
+  assert.match(JSON.parse(await fs.readFile(receipt, 'utf8')), /^[0-9a-f]{64}$/);
+  f.device.tunnelAddress = 'fd00::2';
+  await f.run();
+  await f.run();
+  assert.deepEqual(f.launches.map(l => l.reuse), [false, true, true]);
+  const first = f.launches[0].runner;
+  const reused = f.launches[1].runner;
+  assert.equal(first.TestHostPath, f.manifest.WebDriverAgentRunner.TestHostPath);
+  assert.equal(reused.TestHostBundleIdentifier, f.app.bundleIdentifier);
+  assert.equal(reused.UITargetAppBundleIdentifier, reused.TestHostBundleIdentifier);
+  assert.equal(reused.TestBundleDestinationRelativePath, first.TestBundlePath);
+  assert.equal(reused.UseUITargetAppProvidedByTests, true);
+  for (const key of ['TestHostPath', 'TestBundlePath', 'UITargetAppPath', 'DependentProductPaths']) assert.ok(!(key in reused));
+  assert.deepEqual(reused.TestingEnvironmentVariables, { KEEP: 'unchanged' });
+  assert.deepEqual(reused.EnvironmentVariables, { USE_IP: f.device.tunnelAddress, USE_PORT: '8100', MJPEG_SERVER_PORT: '0' });
+  assert.equal(reused.SystemAttachmentLifetime, 'keepNever');
+  assert.equal(reused.UserAttachmentLifetime, 'keepNever');
+  assert.deepEqual(f.builds, []);
+});
+
+test('a newly built runner only needs a single build and install', async t => {
+  const f = await launchFixture(t, { existing: false });
+  await f.run();
+  await f.run();
+  assert.equal(f.builds.length, 1);
+  assert.deepEqual(f.launches.map(l => l.reuse), [false, true]);
+});
+
+for (const [reason, change] of [
+  ['removed app', f => { f.app = null; }],
+  ['replaced app at the same version', f => { f.app.url = f.app.url.replace('ABC-123', 'DEF-456'); }],
+  ['unavailable app metadata', f => { f.queryFails = true; }],
+  ['different signed product', f => { f.cdhash = 'b'.repeat(40); }],
+  ['missing CDHash', f => { f.cdhash = null; }],
+  ['damaged receipt', f => fs.writeFile(path.join(f.root, 'wda-installation.json'), '{')],
+  ['non-private receipt', f => fs.chmod(path.join(f.root, 'wda-installation.json'), 0o644)],
+  ['expired profile', f => { f.profileExpiry = '2000-01-01T00:00:00Z'; }],
+  ['incompatible XCTest manifest', f => { f.manifest.WebDriverAgentRunner.UseUITargetAppProvidedByTests = false; }],
+  ['different provisioned phone', f => {
+    f.config.device_udid = '00000000-0000000000000002';
+    f.profileDevices.push(f.config.device_udid);
+  }],
+]) {
+  test(`XCTest installs normally after a cache miss due to ${reason}`, async t => {
+    const f = await launchFixture(t);
+    await f.run();
+    await change(f);
+    const session = await f.start();
+    f.queryFails = false;
+    await session.close();
+    assert.deepEqual(f.launches.map(l => l.reuse), [false, false]);
+  });
+}
+
+for (const failure of ['wda_connection_failed', 'wda_cleanup_unverified']) {
+  test(`the first install cannot qualify for reuse after ${failure}`, async t => {
+    const f = await launchFixture(t);
+    if (failure === 'wda_connection_failed') f.onLaunch = child => { child.exitCode = 65; };
+    else f.stillListening = true;
+    await assert.rejects(f.run(), { code: failure });
+    f.onLaunch = undefined;
+    f.stillListening = false;
+    await f.run();
+    assert.deepEqual(f.launches.map(l => l.reuse), [false, false]);
+  });
+}
+
+test('an early destination launch failure cleans up before one normal XCTest install', async t => {
+  const f = await launchFixture(t);
+  await f.run();
+  f.events.length = 0;
+  f.onLaunch = (child, reuse) => { if (reuse) child.exitCode = 65; };
+  await f.run();
+  assert.deepEqual(f.events, ['reuse', 'check listener', 'lock', 'install', 'check listener']);
+  assert.notEqual(f.launches[1].results, f.launches[2].results);
+  assert.deepEqual(f.launches[2].runner, f.launches[0].runner);
+  assert.ok(!(await fs.readdir(f.root)).some(name => name.startsWith('session-results-')));
+});
+
+test('a failed fallback install ends the request without additional retries', async t => {
+  const f = await launchFixture(t);
+  await f.run();
+  f.onLaunch = child => { child.exitCode = 65; };
+  await assert.rejects(f.start(), { code: 'wda_connection_failed' });
+  assert.deepEqual(f.launches.map(l => l.reuse), [false, true, false]);
+});
+
+test('a destination timeout defers the normal install until the next request', async t => {
+  const f = await launchFixture(t);
+  let now = 0;
+  t.mock.method(performance, 'now', () => now);
+  await f.run();
+  f.onLaunch = () => { now += 45000; };
+  await assert.rejects(f.start(), { code: 'wda_connection_failed' });
+  assert.deepEqual(f.launches.map(l => l.reuse), [false, true]);
+  f.onLaunch = undefined;
+  await f.run();
+  assert.deepEqual(f.launches.map(l => l.reuse), [false, true, false]);
+});
+
+test('a fallback install shares the original launch deadline', async t => {
+  const f = await launchFixture(t);
+  let now = 0;
+  t.mock.method(performance, 'now', () => now);
+  await f.run();
+  f.onLaunch = (child, reuse) => {
+    if (reuse) child.exitCode = 65;
+    now += 23000;
+  };
+  await assert.rejects(f.start(), { code: 'wda_connection_failed' });
+  assert.deepEqual(f.launches.map(l => l.reuse), [false, true, false]);
+});
+
+for (const [reason, expected] of [
+  ['abort', { name: 'AbortError' }],
+  ['failed cleanup', { code: 'wda_cleanup_unverified' }],
+  ['locked phone', { code: 'wda_connection_failed' }],
+  ['unknown lock state', { code: 'wda_connection_failed' }],
+]) {
+  test(`destination launch cannot retry after ${reason}`, async t => {
+    const f = await launchFixture(t);
+    await f.run();
+    const controller = new AbortController();
+    f.onLaunch = child => {
+      child.exitCode = 65;
+      if (reason === 'abort') controller.abort();
+      if (reason === 'failed cleanup') f.stillListening = true;
+      if (reason === 'locked phone') f.locked = true;
+      if (reason === 'unknown lock state') f.locked = null;
+    };
+    await assert.rejects(f.start(controller.signal), expected);
+    assert.deepEqual(f.launches.map(l => l.reuse), [false, true]);
+  });
 }
 
 test('host preparation reuses existing signed products and requires no selected phone', async t => {
