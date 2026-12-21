@@ -1,8 +1,10 @@
 //! One private snapshot, replaced as the latest iPhone sign-in attempt advances.
 
 use chrono::{SecondsFormat, Utc};
+use serde::de::{Error, MapAccess, Visitor};
 use serde::{Deserialize, Serialize};
 use std::collections::{btree_map::Entry, BTreeMap};
+use std::fmt;
 use std::path::PathBuf;
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread::{self, JoinHandle};
@@ -24,6 +26,69 @@ pub(super) enum Milestone {
     SubmitRequested,
     SubmissionAcknowledged,
     CleanupRequested,
+}
+
+// Only these numeric measurements may cross the helper boundary. Neither
+// arbitrary JSON keys nor values from the phone belong in the report.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum Metric {
+    OpenLockChecksMs,
+    OpenPermitMs,
+    PreviousAppMs,
+    LaunchMs,
+    FormWaitMs,
+    FormChecks,
+    FormRetries,
+    FormCheckMs,
+    RetryWaitMs,
+    EntryPermitMs,
+    FieldCheckMs,
+    EntryMs,
+    ReadbackMs,
+    SubmitPermitMs,
+    FinalCheckMs,
+    ApproveMs,
+    AppiumCommands,
+    ElementQueries,
+}
+
+#[derive(Clone, Serialize)]
+#[serde(transparent)]
+pub(super) struct AuthenticatorMetrics(BTreeMap<Metric, u32>);
+
+impl<'de> Deserialize<'de> for AuthenticatorMetrics {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct MetricsVisitor;
+        impl<'de> Visitor<'de> for MetricsVisitor {
+            type Value = AuthenticatorMetrics;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("bounded Authenticator timings and counters")
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                let mut metrics = BTreeMap::new();
+                while let Some((key, value)) = map.next_entry::<Metric, u32>()? {
+                    let limit = match key {
+                        Metric::FormChecks
+                        | Metric::FormRetries
+                        | Metric::AppiumCommands
+                        | Metric::ElementQueries => 10_000,
+                        _ => 180_000,
+                    };
+                    if value > limit || metrics.insert(key, value).is_some() {
+                        return Err(A::Error::custom("invalid Authenticator measurement"));
+                    }
+                }
+                if metrics.is_empty() {
+                    return Err(A::Error::custom("empty Authenticator measurements"));
+                }
+                Ok(AuthenticatorMetrics(metrics))
+            }
+        }
+        deserializer.deserialize_map(MetricsVisitor)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -155,6 +220,8 @@ struct Report {
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     milestones_ms: BTreeMap<Milestone, u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    authenticator: Option<AuthenticatorMetrics>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     reason: Option<Reason>,
 }
 
@@ -163,6 +230,7 @@ pub(crate) struct Trace {
     detection_scan_ms: u64,
     stage: Stage,
     milestones_ms: BTreeMap<Milestone, u64>,
+    authenticator: Option<AuthenticatorMetrics>,
     pending: Arc<Mutex<Option<Report>>>,
     worker: Option<(mpsc::SyncSender<()>, JoinHandle<()>)>,
 }
@@ -212,6 +280,7 @@ impl Trace {
             detection_scan_ms: u64::try_from(detection_time.as_millis()).unwrap_or(u64::MAX),
             stage: Stage::Preparing,
             milestones_ms: BTreeMap::new(),
+            authenticator: None,
             pending,
             worker,
         };
@@ -245,6 +314,12 @@ impl Trace {
         }
     }
 
+    pub(super) fn record_authenticator(&mut self, metrics: AuthenticatorMetrics) {
+        // Every snapshot is cumulative, including a partial one on failure.
+        self.authenticator = Some(metrics);
+        self.publish(Outcome::InProgress, None);
+    }
+
     pub(crate) fn finish(self, outcome: Outcome, reason: Option<Reason>) {
         self.publish(outcome, reason);
         // Drop drains the terminal snapshot before another attempt can begin.
@@ -261,6 +336,7 @@ impl Trace {
             stage: self.stage,
             outcome,
             milestones_ms: self.milestones_ms.clone(),
+            authenticator: self.authenticator.clone(),
             reason,
         };
         *self.pending.lock().unwrap_or_else(|e| e.into_inner()) = Some(report);
@@ -296,6 +372,7 @@ mod tests {
         };
         let mut previous = start();
         previous.advance(Stage::Connecting);
+        previous.record_authenticator(serde_json::from_str(r#"{"launch_ms":37}"#).unwrap());
         previous.finish(Outcome::Cancelled, Some(Reason::UserCancelled));
         let mut trace = start();
         trace.advance(Stage::WaitingForRequest);
@@ -309,6 +386,7 @@ mod tests {
         let report: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
         assert!(bytes.len() < 512);
         assert_eq!(report.as_object().unwrap().len(), 7);
+        assert!(report.get("authenticator").is_none());
         assert_eq!(report["detection_scan_ms"], 147);
         let times = report["milestones_ms"].as_object().unwrap();
         assert_eq!(times.len(), 1);
@@ -324,6 +402,42 @@ mod tests {
             std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
             0o600
         );
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn failed_attempt_preserves_only_the_latest_partial_measurements() {
+        let directory = std::env::temp_dir().join(format!("waal-report-{}", uuid::Uuid::new_v4()));
+        let path = directory.join(FILE_NAME);
+        let writer_path = path.clone();
+        let mut trace = Trace::start_with(Duration::ZERO, move || Ok(writer_path));
+        trace.advance(Stage::WaitingForRequest);
+        trace.record_authenticator(serde_json::from_str(r#"{"form_checks":1}"#).unwrap());
+        let partial = serde_json::json!({
+            "open_lock_checks_ms": 52,
+            "open_permit_ms": 31,
+            "previous_app_ms": 120,
+            "launch_ms": 375,
+            "form_wait_ms": 700,
+            "form_checks": 2,
+            "form_retries": 1,
+            "form_check_ms": 400,
+            "retry_wait_ms": 300,
+            "entry_permit_ms": 34,
+            "field_check_ms": 10000,
+            "appium_commands": 20,
+            "element_queries": 13
+        });
+        trace.advance(Stage::VerifyingNumberField);
+        trace.record_authenticator(serde_json::from_value(partial.clone()).unwrap());
+        trace.finish(Outcome::Failed, Some(Reason::FieldVerificationTimeout));
+
+        let report: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+        assert_eq!(report["authenticator"], partial);
+        assert_eq!(report["stage"], "verifying_number_field");
+        assert_eq!(report["reason"], "field_verification_timeout");
+        assert_eq!(report["outcome"], "failed");
         std::fs::remove_dir_all(directory).unwrap();
     }
 
@@ -344,7 +458,16 @@ mod tests {
         trace.observe(Stage::Connecting, Some(Milestone::RunnerStarting));
         trace.observe(Stage::Connecting, Some(Milestone::PhoneConnected));
         trace.observe(Stage::EnteringNumber, Some(Milestone::NumberEntryStarting));
+        trace.record_authenticator(serde_json::from_str(r#"{"entry_ms":400}"#).unwrap());
         trace.advance(Stage::SubmittingNumber);
+        let timings = serde_json::json!({
+            "entry_ms": 400,
+            "readback_ms": 95,
+            "submit_permit_ms": 24,
+            "final_check_ms": 670,
+            "approve_ms": 480
+        });
+        trace.record_authenticator(serde_json::from_value(timings.clone()).unwrap());
         // A progress message may precede the protocol's submission acknowledgement.
         trace.observe(Stage::WaitingForConfirmation, None);
         assert!(!trace
@@ -372,6 +495,7 @@ mod tests {
         assert!(cleanup <= report["elapsed_ms"].as_u64().unwrap());
         assert_eq!(report["stage"], "closing_session");
         assert_eq!(report["outcome"], "submitted_unverified");
+        assert_eq!(report["authenticator"], timings);
         std::fs::remove_dir_all(directory).unwrap();
     }
 

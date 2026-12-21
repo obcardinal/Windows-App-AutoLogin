@@ -11,12 +11,16 @@ const layout = { bundle_id: AUTHENTICATOR_BUNDLE, evidence: 'synthetic unit fixt
   number_field: { attribute: 'name', value: 'syntheticNumberInput' },
   submit_button: { attribute: 'name', value: 'syntheticSubmit' }, empty_values: [''] };
 const request = () => ({ account: 'test@example.com', number: '42', expires_in_ms: 2000 });
-const element = id => ({ 'element-6066-11e4-a52e-4f735466cecf': id });
+const twoHeadings = { ...layout, account_label_format: 'organization_email',
+  headings: [...layout.headings, { attribute: 'label', value: 'Synthetic instructions' }] };
+const element = (id, type, enabled = true) => ({
+  'element-6066-11e4-a52e-4f735466cecf': id, type: `XCUIElementType${type}`, enabled,
+});
 
 function fixture() {
   const state = { locked: false, activeBundle: AUTHENTICATOR_BUNDLE, alerts: 0, headings: 1, accounts: 1,
     fields: 1, buttons: 1, enabled: true, field: 'number-field', submit: 'submit-button', value: '', writes: 0, clicks: 0,
-    scripts: [], mutations: [], permits: [], statuses: [] };
+    scripts: [], queries: [], mutations: [], permits: [], statuses: [] };
   const session = {
     execute: async (script, args) => {
       state.scripts.push(script);
@@ -34,25 +38,34 @@ function fixture() {
         assert.equal(method, 'POST');
         assert.equal(body.using, '-ios predicate string');
         const predicate = body.value;
-        let ids;
-        if (predicate.includes("type == 'XCUIElementTypeAlert'")) {
-          ids = Array(state.alerts).fill('alert');
-          if (state.pendingControl && predicate.includes(state.pendingControl)) ids.push('pending');
+        state.queries.push(predicate);
+        const found = [];
+        const add = (count, ...args) => {
+          for (let i = 0; i < count; i++) found.push(element(...args));
+        };
+        assert.ok(predicate.includes("type == 'XCUIElementTypeAlert' AND visible == 1"));
+        add(state.alerts, 'alert', 'Alert');
+        if (state.clicks) {
+          if (state.pendingControl && predicate.includes(state.pendingControl)) found.push(element('pending', 'Button'));
+          return found;
         }
-        else if (predicate.includes('Synthetic number matching heading')) ids = Array(state.headings).fill('heading');
-        else if (predicate.includes('test@example.com')) {
+        if (predicate.includes('Synthetic number matching heading')) add(state.headings, 'heading', 'StaticText');
+        if (predicate.includes('Synthetic instructions')) add(state.instructions ?? 1, 'instructions', 'StaticText');
+        if (predicate.includes('test@example.com')) {
           const suffix = ', test@example.com';
           const matching = state.accountLabel === undefined || (predicate.includes('ENDSWITH')
             ? state.accountLabel.endsWith(suffix) && state.accountLabel !== suffix
             : state.accountLabel === 'test@example.com');
-          ids = matching ? Array(state.accounts).fill('account') : [];
+          if (matching) add(state.accounts, 'account', predicate.includes('ENDSWITH') ? 'Other' : 'StaticText');
           state.accountPredicate = predicate;
         }
-        else if (predicate.includes('XCUIElementTypeSecureTextField')) ids = Array(state.fields).fill(state.field);
-        else if (predicate.includes('syntheticNumberInput')) ids = [state.field];
-        else if (predicate.includes('syntheticSubmit')) ids = Array(state.buttons).fill(state.submit);
-        else assert.fail('Unexpected selector');
-        return ids.map(element);
+        if (predicate.includes("type == 'XCUIElementTypeTextField' AND visible == 1)")) {
+          add(state.fields, state.field, 'TextField');
+        }
+        if (predicate.includes('XCUIElementTypeSecureTextField')) add(state.secureFields ?? 0, 'secure', 'SecureTextField');
+        if (predicate.includes('syntheticNumberInput')) add(state.numberFields ?? 1, state.exactField ?? state.field, 'TextField');
+        if (predicate.includes('syntheticSubmit')) add(state.buttons, state.submit, 'Button', state.enabled);
+        return state.transform?.(found, predicate) ?? found;
       }
       if (route === `/element/${state.field}/attribute/value`) return state.value;
       if (route === `/element/${state.submit}/enabled`) return state.enabled;
@@ -111,6 +124,159 @@ test('matching request requires separate permits and submits exactly once, leavi
   assert.equal(state.clicks, 1);
   assert.equal(state.statuses.at(-1), 'complete_confirmation_on_iphone');
   assert.ok(state.scripts.every(value => ['mobile: isLocked', 'mobile: activeAppInfo', 'mobile: launchApp'].includes(value)));
+});
+
+test('a ready two-heading form uses two searches per check and reports only elapsed times and counts', async () => {
+  const { state, run } = fixture();
+  let clock = 0;
+  const snapshots = [];
+  const calls = [];
+  state.beforeRead = (_method, route) => { clock += 10; calls.push(route); };
+  state.onPermit = () => { clock += state.permits.length; };
+  await run({ layout: twoHeadings, now: () => clock, onPreviousApp: () => {},
+    onDiagnostics: snapshot => snapshots.push(snapshot) });
+  assert.equal(calls.length, 23);
+  assert.equal(state.queries.length, 6);
+  for (let i = 0; i < state.queries.length; i += 2) {
+    assert.match(state.queries[i], /Synthetic number matching heading/);
+    assert.match(state.queries[i], /XCUIElementTypeSecureTextField/);
+    assert.match(state.queries[i + 1], /Synthetic instructions/);
+    assert.match(state.queries[i + 1], /ENDSWITH/);
+    assert.match(state.queries[i + 1], /syntheticNumberInput/);
+    assert.match(state.queries[i + 1], /syntheticSubmit/);
+  }
+  assert.deepEqual(calls.slice(-3), ['/element/number-field/attribute/value', '/element/submit-button/enabled',
+    '/element/submit-button/click']);
+  assert.equal(calls.filter(route => route.endsWith('/enabled')).length, 1);
+  assert.deepEqual(snapshots[0], { appium_commands: 4, element_queries: 0,
+    open_lock_checks_ms: 20, open_permit_ms: 1, previous_app_ms: 10, launch_ms: 10 });
+  assert.deepEqual(snapshots.at(-1), {
+    open_lock_checks_ms: 20, open_permit_ms: 1, previous_app_ms: 10, launch_ms: 10, form_wait_ms: 50,
+    form_checks: 1, form_retries: 0, form_check_ms: 50, retry_wait_ms: 0,
+    entry_permit_ms: 2, field_check_ms: 50, entry_ms: 10, readback_ms: 10,
+    submit_permit_ms: 3, final_check_ms: 60, approve_ms: 10, appium_commands: 23, element_queries: 6,
+  });
+});
+
+test('a plain email and a heading require separate static text searches', async () => {
+  const { state, session } = fixture();
+  const plainEmail = { ...twoHeadings, account_label_format: 'email' };
+  const screen = await observeNumberMatch(session, plainEmail, request().account);
+  assert.equal(screen.kind, 'number_match');
+  assert.equal(state.queries.length, 3);
+  assert.ok(!state.accountPredicate.includes('Synthetic instructions'));
+  state.accounts = 0;
+  await assert.rejects(observeNumberMatch(session, plainEmail, request().account), { code: 'account_mismatch' });
+});
+
+test('waiting stops at the first missing heading or alert and measures actual retry time', async () => {
+  for (const [initial, searches, phase] of [
+    [{ headings: 0 }, 1, 'waiting_for_number_request'],
+    [{ headings: 0, fields: 2 }, 1, 'waiting_for_number_request'],
+    [{ instructions: 0 }, 2, 'waiting_for_number_request'],
+    [{ instructions: 0, fields: 0, numberFields: 0, accounts: 0, buttons: 0 }, 2, 'waiting_for_number_request'],
+    [{ alerts: 1 }, 1, 'manual_confirmation_required'],
+  ]) {
+    const { state, run } = fixture();
+    Object.assign(state, initial);
+    let clock = 0;
+    let metrics;
+    state.beforeRead = () => { clock += 5; };
+    await run({ layout: twoHeadings, now: () => clock, onPreviousApp: () => {},
+      onDiagnostics: snapshot => { metrics = snapshot; },
+      wait: async delay => {
+        assert.deepEqual(state.statuses, [phase]);
+        assert.equal(state.queries.length, searches);
+        assert.deepEqual(state.permits, ['open_authenticator']);
+        clock += delay + 8;
+        Object.assign(state, { alerts: 0, headings: 1, instructions: 1, fields: 1, numberFields: 1, accounts: 1, buttons: 1 });
+      } });
+    assert.equal(metrics.form_checks, 2);
+    assert.equal(metrics.form_retries, 1);
+    assert.equal(metrics.form_check_ms, (2 + searches + 5) * 5);
+    assert.equal(metrics.retry_wait_ms, 308);
+    assert.equal(metrics.form_wait_ms, metrics.form_check_ms + metrics.retry_wait_ms);
+    assert.equal(metrics.appium_commands, 23 + 2 + searches);
+    assert.equal(metrics.element_queries, 6 + searches);
+  }
+});
+
+test('grouped results must identify each heading, the only field and the exact controls unambiguously', async () => {
+  for (const change of [{ headings: 2 }, { instructions: 2 }, { fields: 0 }, { fields: 2 },
+    { secureFields: 1 }, { numberFields: 2 }, { numberFields: 0 }, { exactField: 'different' },
+    { buttons: 0 }, { submit: 'number-field' }, { field: 'heading' }, { field: 'instructions' },
+    { submit: 'instructions' }, { accounts: 2 }, { fields: 0, numberFields: 0 },
+    { transform: (items, selector) => selector.includes('syntheticSubmit') ? [] : items }]) {
+    const { state, run } = fixture();
+    Object.assign(state, change);
+    await assert.rejects(run({ layout: twoHeadings }), { code: 'ambiguous_authenticator_screen' });
+    assert.deepEqual(state.mutations, ['open']);
+  }
+  for (const type of [undefined, 'XCUIElementTypeCell']) {
+    const { state, run } = fixture();
+    state.transform = items => items.map(item => ({ ...item, type }));
+    await assert.rejects(run({ layout: twoHeadings }), { code: 'invalid_device_response' });
+    assert.deepEqual(state.mutations, ['open']);
+  }
+});
+
+test('each grouped check still rejects an alert, a secure field or a lost search before submit', async () => {
+  for (const [profile, searches] of [[twoHeadings, 2], [{ ...twoHeadings, account_label_format: 'email' }, 3]]) {
+    for (let group = 1; group <= searches; group++) {
+      for (const replacement of [[], [element('system', 'Alert')]]) {
+        const { state, run } = fixture();
+        state.onPermit = action => {
+          if (action !== 'submit_number') return;
+          let query = 0;
+          state.transform = found => ++query === group ? replacement : found;
+        };
+        await assert.rejects(run({ layout: profile }), error =>
+          ['screen_changed', 'ambiguous_authenticator_screen'].includes(error.code));
+        assert.deepEqual(state.mutations, ['open', 'write']);
+      }
+    }
+  }
+  const { state, run } = fixture();
+  state.onPermit = action => { if (action === 'submit_number') state.secureFields = 1; };
+  await assert.rejects(run({ layout: twoHeadings }), { code: 'ambiguous_authenticator_screen' });
+  assert.equal(state.clicks, 0);
+});
+
+test('the combined search must still find the second heading after each permit', async () => {
+  for (const permit of ['enter_number', 'submit_number']) {
+    const { state, run } = fixture();
+    state.onPermit = action => { if (action === permit) state.instructions = 0; };
+    await assert.rejects(run({ layout: twoHeadings }), { code: 'screen_changed' });
+    assert.deepEqual(state.mutations, permit === 'enter_number' ? ['open'] : ['open', 'write']);
+  }
+});
+
+test('a button disabled during the final field read prevents submission', async () => {
+  const { state, run } = fixture();
+  state.beforeRead = (_method, route) => {
+    if (state.permits.length === 3 && route.endsWith('/attribute/value')) state.enabled = false;
+  };
+  await assert.rejects(run(), { code: 'screen_changed' });
+  assert.deepEqual(state.mutations, ['open', 'write']);
+});
+
+test('a failed field check preserves its duration and omits later steps', async () => {
+  const { state, run } = fixture();
+  let clock = 0;
+  let metrics;
+  state.onPermit = action => {
+    if (action === 'enter_number') {
+      state.beforeRead = () => { clock += 7; };
+      state.accounts = 0;
+    }
+  };
+  await assert.rejects(run({ layout: twoHeadings, now: () => clock,
+    onDiagnostics: snapshot => { metrics = snapshot; } }), { code: 'account_mismatch' });
+  assert.equal(metrics.field_check_ms, 28);
+  assert.equal(metrics.entry_permit_ms, 0);
+  for (const key of ['entry_ms', 'readback_ms', 'submit_permit_ms', 'final_check_ms', 'approve_ms', 'previous_app_ms']) {
+    assert.ok(!Object.hasOwn(metrics, key));
+  }
 });
 
 test('locked or unknown lock state never launches Authenticator', async () => {
@@ -334,8 +500,10 @@ test('a field read that hangs for ten seconds cannot write when it eventually re
   await blocked.promise;
   t.mock.timers.tick(10000);
   await assert.rejects(attempt, { code: 'field_verification_timeout' });
+  const searches = state.queries.length;
   release.resolve();
   await new Promise(resolve => setImmediate(resolve));
+  assert.equal(state.queries.length, searches);
   assert.deepEqual(state.mutations, ['open']);
 });
 
@@ -392,6 +560,12 @@ async function phoneAttempt({ initial = previous, appState = 3, finish = true, c
   input.write(JSON.stringify({ ...request(), version: 1 }) + '\n');
   const status = await result;
   assert.ok(!JSON.stringify(messages).includes(previous));
+  const diagnostics = messages.filter(message => message.type === 'diagnostics');
+  const last = diagnostics.at(-1);
+  assert.ok(Number.isInteger(last.metrics.approve_ms));
+  assert.equal(last.metrics.element_queries, 6);
+  assert.ok(messages.indexOf(last) < messages.findIndex(message => ['submitted', 'error'].includes(message.type)));
+  assert.ok(diagnostics.every(message => Object.values(message.metrics).every(Number.isSafeInteger)));
   assert.equal(state.clicks, 1);
   if (clickFailure || !finish) {
     assert.equal(status, 1);

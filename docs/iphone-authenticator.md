@@ -79,6 +79,27 @@ measures how long the Mac spent
 scanning the Windows App window on the pass that recognized the request. The
 time between the number appearing on screen and that scan starting is unknown.
 
+The Mac saves the measurements from the helper’s latest `diagnostics` message
+in the optional `authenticator` object. An interrupted attempt may have only
+partial data. Each `_ms` value measures an operation’s duration in milliseconds.
+
+- `open_permit_ms`, `entry_permit_ms` and `submit_permit_ms` measure how long
+  the helper waited for the Mac to authorize each action.
+- `open_lock_checks_ms` totals the two lock checks before opening Authenticator.
+  `previous_app_ms` covers identifying the previous app. `launch_ms` covers the
+  command to open Authenticator.
+- `form_wait_ms` includes the total time spent checking for the form
+  (`form_check_ms`) and pausing between checks (`retry_wait_ms`). `form_checks`
+  counts checks during this wait. `form_retries` counts retry pauses started.
+- `field_check_ms`, `entry_ms` and `readback_ms` measure the check before
+  entry, the write and the subsequent read of the field.
+- `final_check_ms` covers the last screen check. `approve_ms` ends when the
+  **Approve** command returns or fails. It cannot confirm Face ID or sign-in.
+- `appium_commands` counts commands sent from the first lock check after
+  session setup through the **Approve** response or an earlier failure.
+  It includes failed commands and element searches (`element_queries`).
+  Setup, return navigation and cleanup are excluded.
+
 Supported Authenticator UI is pinned to the observed selectors in
 `script/iphone-automation/authenticator.mjs`. A missing profile fails before a
 phone session starts; an unexpected language, alert, account label, or

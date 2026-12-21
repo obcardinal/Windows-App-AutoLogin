@@ -18,6 +18,8 @@ const LIFETIME: Duration = Duration::from_secs(120);
 const HELPER_CLEANUP: Duration = Duration::from_secs(12);
 // Matches RETURN_TO_APP_MS in run-request.mjs, only after an explicit finish.
 const RETURN_TO_APP: Duration = Duration::from_secs(4);
+const DESKTOP_POLL: Duration = Duration::from_millis(500);
+const HELPER_QUEUE_CAPACITY: usize = 16;
 const MAX_LINE: usize = 4096;
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -264,11 +266,21 @@ fn verified_node_command() -> anyhow::Result<Command> {
 #[derive(Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 enum HelperEvent {
-    Status { phase: String },
-    Authorize { sequence: u64, action: String },
+    Status {
+        phase: String,
+    },
+    Authorize {
+        sequence: u64,
+        action: String,
+    },
+    Diagnostics {
+        metrics: report::AuthenticatorMetrics,
+    },
     Submitted {},
     Closed {},
-    Error { code: String },
+    Error {
+        code: String,
+    },
 }
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
@@ -284,6 +296,34 @@ enum Protocol {
 }
 
 impl Protocol {
+    fn awaiting_permit(self) -> bool {
+        matches!(
+            self,
+            Self::Initial | Self::OpenPermitted | Self::EntryPermitted
+        )
+    }
+
+    /// None means the desktop poll must run now.
+    fn receive_before_poll<T>(
+        self,
+        rx: &mpsc::Receiver<T>,
+        elapsed: Duration,
+        drained: &mut usize,
+    ) -> Option<Result<T, mpsc::RecvTimeoutError>> {
+        if elapsed < DESKTOP_POLL {
+            let wait = (DESKTOP_POLL - elapsed).min(Duration::from_millis(100));
+            return Some(rx.recv_timeout(wait));
+        }
+        // A queued permit request can follow status or diagnostics. Process
+        // at most one channel's worth of ready events, without blocking.
+        if !self.awaiting_permit() || *drained >= HELPER_QUEUE_CAPACITY {
+            return None;
+        }
+        let event = rx.try_recv().ok()?;
+        *drained += 1;
+        Some(Ok(event))
+    }
+
     fn authorize(&mut self, sequence: u64, action: &str) -> anyhow::Result<Stage> {
         let (next, stage) = match (*self, sequence, action) {
             (Self::Initial, 1, "open_authenticator") => {
@@ -438,7 +478,7 @@ pub(crate) fn assist(
         trace.observe(Stage::Preparing, Some(Milestone::HelperSpawned));
         process.input = Some(process.child.stdin.take().ok_or(Reason::HelperIoFailed)?);
         let output = process.child.stdout.take().ok_or(Reason::HelperIoFailed)?;
-        let (tx, rx) = mpsc::sync_channel(16);
+        let (tx, rx) = mpsc::sync_channel(HELPER_QUEUE_CAPACITY);
         let reader_cleanup_failed = cleanup_failed.clone();
         process.reader = Some(std::thread::spawn(move || {
             let mut reader = BufReader::new(output);
@@ -478,13 +518,16 @@ pub(crate) fn assist(
         let deadline = Instant::now() + LIFETIME;
         let mut protocol = Protocol::default();
         let mut last_validation = Instant::now();
+        let mut drained = 0;
         let mut cleanup_deadline = None;
         loop {
             is_current().map_err(|_| Reason::Cancelled)?;
             if Instant::now() >= cleanup_deadline.unwrap_or(deadline) {
                 return Err(Reason::DeadlineExceeded);
             }
-            if last_validation.elapsed() >= Duration::from_millis(500) {
+            let Some(message) =
+                protocol.receive_before_poll(&rx, last_validation.elapsed(), &mut drained)
+            else {
                 if protocol == Protocol::Submitted {
                     use crate::macos_ax::sso::Completion;
                     if !matches!(
@@ -502,22 +545,30 @@ pub(crate) fn assist(
                         trace.advance(Stage::ClosingSession);
                         cleanup_deadline = Some(Instant::now() + RETURN_TO_APP + HELPER_CLEANUP);
                     }
-                } else if matches!(
-                    protocol,
-                    Protocol::Initial | Protocol::OpenPermitted | Protocol::EntryPermitted
-                ) {
+                } else if protocol.awaiting_permit() {
                     // Once submit is permitted the desktop can advance before
                     // WDA returns its click response. Await the explicit helper
                     // response instead of cancelling a completed click as stale.
                     validate_desktop()?;
                 }
                 last_validation = Instant::now();
-            }
-            match rx.recv_timeout(Duration::from_millis(100)) {
+                drained = 0;
+                continue;
+            };
+            match message {
                 Ok(Ok(Some(HelperEvent::Status { phase }))) => {
                     let (phase, stage, milestone) = Phase::from_helper(&phase)?;
                     trace.observe(stage, milestone);
                     notify(phase);
+                }
+                Ok(Ok(Some(HelperEvent::Diagnostics { metrics }))) => {
+                    if matches!(
+                        protocol,
+                        Protocol::Submitted | Protocol::Finishing | Protocol::Closed
+                    ) {
+                        return Err(Reason::ProtocolError);
+                    }
+                    trace.record_authenticator(metrics);
                 }
                 Ok(Ok(Some(HelperEvent::Authorize { sequence, action }))) => {
                     let stage = protocol
@@ -525,6 +576,9 @@ pub(crate) fn assist(
                         .map_err(|_| Reason::ProtocolError)?;
                     trace.advance(stage);
                     validate_desktop()?;
+                    // This required check also satisfies the periodic desktop poll.
+                    last_validation = Instant::now();
+                    drained = 0;
                     send(
                         process.input.as_mut().unwrap(),
                         &serde_json::json!({"permit": sequence}),
@@ -585,6 +639,75 @@ pub(crate) fn assist(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn due_poll_reaches_queued_permit_in_order_even_after_progress_messages() {
+        let (tx, rx) = mpsc::sync_channel(HELPER_QUEUE_CAPACITY);
+        let mut protocol = Protocol::default();
+        for (sequence, action) in [
+            (1, "open_authenticator"),
+            (2, "enter_number"),
+            (3, "submit_number"),
+        ] {
+            let mut drained = 0;
+            tx.try_send(HelperEvent::Status {
+                phase: "iphone_connected".into(),
+            })
+            .unwrap();
+            tx.try_send(HelperEvent::Diagnostics {
+                metrics: serde_json::from_str(r#"{"appium_commands":1}"#).unwrap(),
+            })
+            .unwrap();
+            tx.try_send(HelperEvent::Authorize {
+                sequence,
+                action: action.into(),
+            })
+            .unwrap();
+            let mut next = || protocol.receive_before_poll(&rx, DESKTOP_POLL, &mut drained);
+            assert!(matches!(next(), Some(Ok(HelperEvent::Status { .. }))));
+            assert!(matches!(next(), Some(Ok(HelperEvent::Diagnostics { .. }))));
+            let Some(Ok(HelperEvent::Authorize { sequence, action })) = next() else {
+                panic!("unexpected extra desktop poll before permit");
+            };
+            protocol.authorize(sequence, &action).unwrap();
+        }
+    }
+
+    #[test]
+    fn an_empty_or_continuously_refilled_queue_cannot_starve_a_due_poll() {
+        let (tx, rx) = mpsc::sync_channel(HELPER_QUEUE_CAPACITY);
+        let mut drained = 0;
+        let protocol = Protocol::Initial;
+        let mut next = || protocol.receive_before_poll(&rx, DESKTOP_POLL, &mut drained);
+        assert!(next().is_none());
+        for n in 0..HELPER_QUEUE_CAPACITY {
+            tx.try_send(n).unwrap();
+            assert_eq!(next(), Some(Ok(n)));
+        }
+        tx.try_send(HELPER_QUEUE_CAPACITY).unwrap();
+        assert!(next().is_none());
+        assert_eq!(rx.try_recv(), Ok(HELPER_QUEUE_CAPACITY));
+    }
+
+    #[test]
+    fn completion_poll_is_never_deferred_for_queued_messages() {
+        let (tx, rx) = mpsc::sync_channel(HELPER_QUEUE_CAPACITY);
+        tx.try_send(()).unwrap();
+        let mut drained = 0;
+        for protocol in [
+            Protocol::SubmitPermitted,
+            Protocol::Submitted,
+            Protocol::Finishing,
+        ] {
+            assert!(protocol
+                .receive_before_poll(&rx, DESKTOP_POLL, &mut drained)
+                .is_none());
+        }
+        assert_eq!(
+            Protocol::Submitted.receive_before_poll(&rx, Duration::ZERO, &mut drained),
+            Some(Ok(()))
+        );
+    }
 
     #[test]
     fn permissions_are_ordered_and_cannot_be_reused() {
@@ -660,6 +783,41 @@ mod tests {
             ("entering_number", Some(Milestone::NumberEntryStarting)),
         ] {
             assert_eq!(Phase::from_helper(status).unwrap().2, milestone);
+        }
+    }
+
+    #[test]
+    fn helper_diagnostics_only_accept_known_bounded_numeric_measurements() {
+        let valid = br#"{"type":"diagnostics","metrics":{"launch_ms":180000,"form_checks":10000,"form_retries":0}}
+"#;
+        let Some(HelperEvent::Diagnostics { metrics }) = read_event(&mut valid.as_slice()).unwrap()
+        else {
+            panic!("expected measurements");
+        };
+        assert_eq!(
+            serde_json::to_value(metrics).unwrap(),
+            serde_json::json!({"launch_ms":180000,"form_checks":10000,"form_retries":0})
+        );
+        for invalid in [
+            r#"{}"#,
+            r#"[]"#,
+            r#"{"account":"sample@example.invalid"}"#,
+            r#"{"launch_ms":1,"number":42}"#,
+            r#"{"launch_ms":1,"launch_ms":2}"#,
+            r#"{"open_permit_ms":180001}"#,
+            r#"{"appium_commands":10001}"#,
+            r#"{"element_queries":10001}"#,
+            r#"{"form_checks":10001}"#,
+            r#"{"form_retries":10001}"#,
+            r#"{"entry_ms":-1}"#,
+            r#"{"submit_permit_ms":3.5}"#,
+            r#"{"readback_ms":"42"}"#,
+            r#"{"approve_ms":null}"#,
+            r#"{"field_check_ms":false}"#,
+            r#"{"final_check_ms":{"value":1}}"#,
+        ] {
+            let line = format!("{{\"type\":\"diagnostics\",\"metrics\":{invalid}}}\n");
+            assert!(read_event(&mut line.as_bytes()).is_err());
         }
     }
 

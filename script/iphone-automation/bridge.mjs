@@ -42,6 +42,8 @@ export function sessionCapabilities(config, wdaPort, nativeWda) {
     'appium:shouldTerminateApp': false,
     'appium:autoAcceptAlerts': false,
     'appium:autoDismissAlerts': false,
+    // Disambiguate grouped searches without requesting labels or field values.
+    'appium:settings': { elementResponseAttributes: 'type,enabled', shouldUseCompactResponses: false },
     'appium:disableAutomaticScreenshots': true,
     'appium:printPageSourceOnFindFailure': false,
     'appium:showXcodeLog': false,

@@ -195,6 +195,42 @@ test('unknown errors and status values cannot leak request or phone content', as
   assertPrivate(h.state);
 });
 
+test('diagnostics accept only bounded numeric measurements and do not authorize actions', async () => {
+  const metrics = { launch_ms: 180000, appium_commands: 10000, form_retries: 0 };
+  const h = harness({ assist: async ({ onDiagnostics }) => {
+    for (const invalid of [null, [], {}, { number: 42 }, { account: request().account, launch_ms: 1 },
+      { launch_ms: 180001 }, { appium_commands: 10001 }, { element_queries: -1 }, { entry_ms: 0.1 },
+      { form_checks: null }, { readback_ms: NaN }, { approve_ms: 'private-server-body' },
+      { final_check_ms: { value: 42 } }, { launch_ms: 10, toJSON: () => request() }]) {
+      onDiagnostics(invalid);
+    }
+    onDiagnostics(metrics);
+  } });
+  h.send(request());
+  assert.equal(await h.result, 1);
+  assert.deepEqual(h.state.messages, [
+    { type: 'diagnostics', metrics },
+    { type: 'error', code: 'invalid_protocol' },
+  ]);
+  assertPrivate(h.state);
+});
+
+test('a permission timeout can report the failed wait before the terminal error', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const h = harness({ assist: async ({ authorize, onDiagnostics }) => {
+    try { await authorize('open_authenticator'); }
+    finally { onDiagnostics({ open_permit_ms: 5000 }); }
+  } });
+  h.send({ ...request(), expires_in_ms: 10000 });
+  await turn();
+  t.mock.timers.tick(5000);
+  assert.equal(await h.result, 1);
+  assert.deepEqual(h.state.messages.slice(-2), [
+    { type: 'diagnostics', metrics: { open_permit_ms: 5000 } },
+    { type: 'error', code: 'authorization_timeout' },
+  ]);
+});
+
 test('known runner preparation phases and setup failures remain actionable without raw text', async () => {
   const h = harness({ sessionFactory: async ({ onStatus }) => {
     onStatus({ phase: 'preparing_iphone_runner' });

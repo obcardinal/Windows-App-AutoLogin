@@ -8,6 +8,10 @@ import { AutomationError } from './support.mjs';
 const MAX_LINE_BYTES = 4096;
 const RETURN_TO_APP_MS = 4000;
 const ACTIONS_BY_STEP = ['open_authenticator', 'enter_number', 'submit_number'];
+const DURATIONS = new Set(['open_lock_checks_ms', 'open_permit_ms', 'previous_app_ms', 'launch_ms', 'form_wait_ms', 'form_check_ms',
+  'retry_wait_ms', 'entry_permit_ms', 'field_check_ms', 'entry_ms', 'readback_ms', 'submit_permit_ms',
+  'final_check_ms', 'approve_ms']);
+const COUNTERS = new Set(['form_checks', 'form_retries', 'appium_commands', 'element_queries']);
 const PHASES = new Set(['waiting_for_device', 'waiting_for_unlock', 'lock_state_unavailable',
   'preparing_iphone_runner', 'starting_iphone_runner', 'starting_iphone_connection', 'iphone_connected', 'waiting_for_authenticator',
   'manual_confirmation_required', 'waiting_for_number_request', 'entering_number',
@@ -124,6 +128,18 @@ export class RequestProtocol {
     }
   }
 
+  diagnostics(snapshot) {
+    if (this.state !== 'running' && !(this.state === 'permission' && this.failure)) return;
+    if (!snapshot || typeof snapshot !== 'object' || Array.isArray(snapshot)) return;
+    const metrics = {};
+    for (const [key, value] of Object.entries(snapshot)) {
+      const limit = DURATIONS.has(key) ? 180000 : COUNTERS.has(key) ? 10000 : -1;
+      if (!Number.isSafeInteger(value) || value < 0 || value > limit) return;
+      metrics[key] = value;
+    }
+    if (Object.keys(metrics).length) this.emit({ type: 'diagnostics', metrics });
+  }
+
   authorize(action) {
     if (this.failure) return Promise.reject(this.failure);
     if (this.state !== 'running' || this.sequence >= ACTIONS_BY_STEP.length
@@ -168,7 +184,7 @@ export class RequestProtocol {
   }
 }
 
-/** Returns a process exit status; output is bounded status/error codes only. */
+/** Output is limited to fixed protocol events and bounded numeric measurements. */
 export async function runRequest({ input = process.stdin, output = process.stdout, signal,
   sessionFactory = createIphoneSession, layout = verifiedAuthenticatorLayout(),
   assist = assistNumberMatch } = {}) {
@@ -196,6 +212,7 @@ export async function runRequest({ input = process.stdin, output = process.stdou
     let previousBundle;
     const result = await assist({ session, layout, request: { ...request, expires_in_ms: remaining },
       onPreviousApp: bundleId => { previousBundle = bundleId; },
+      onDiagnostics: snapshot => protocol.diagnostics(snapshot),
       authorize: action => protocol.authorize(action), onStatus: phase => protocol.status(phase), signal: controller.signal });
     await protocol.complete(result);
     // Approve may still require Face ID. Only finish from the Mac releases the screen.

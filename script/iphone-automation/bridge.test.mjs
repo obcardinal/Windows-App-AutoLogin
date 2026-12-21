@@ -376,6 +376,7 @@ test('capabilities preserve app data, manual biometric/alert control and private
     assert.equal(caps[`appium:${key}`], false);
   }
   assert.equal(caps['appium:disableAutomaticScreenshots'], true);
+  assert.deepEqual(caps['appium:settings'], { elementResponseAttributes: 'type,enabled', shouldUseCompactResponses: false });
   assert.ok(!Object.hasOwn(caps, 'appium:app'));
   assert.ok(!Object.hasOwn(caps, 'appium:bundleId'));
   assert.equal(caps['appium:webDriverAgentUrl'], 'http://[fd00::1]:8100');
